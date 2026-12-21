@@ -5,92 +5,35 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      targets:
-        description: 'Build target platform'
-        required: true
-        default: 'all'
-        type: choice
-        options:
-          - all
-          - macos
-          - macos-arm64
-          - macos-x86_64
-          - windows
-      edition:
-        description: 'Package edition (lite or full)'
-        required: true
-        default: 'lite'
-        type: choice
-        options:
-          - lite
-          - full
 
 permissions:
   contents: write
 
 jobs:
-  prepare:
-    name: Resolve Build Matrix
-    runs-on: ubuntu-latest
-    outputs:
-      run_windows: ${{ steps.calc.outputs.run_windows }}
-      run_macos: ${{ steps.calc.outputs.run_macos }}
-      macos_matrix: ${{ steps.calc.outputs.macos_matrix }}
-      edition: ${{ steps.calc.outputs.edition }}
-    steps:
-      - id: calc
-        shell: bash
-        run: |
-          TARGETS="${{ inputs.targets || 'all' }}"
-          EDITION="${{ inputs.edition || 'lite' }}"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TARGETS="all"
-            EDITION="lite"
-          fi
-
-          RUN_WINDOWS="false"
-          RUN_MACOS="false"
-          MACOS_MATRIX="[]"
-
-          case "$TARGETS" in
-            all)
-              RUN_WINDOWS="true"
-              RUN_MACOS="true"
-              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"},{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
-              ;;
-            windows)
-              RUN_WINDOWS="true"
-              ;;
-            macos)
-              RUN_MACOS="true"
-              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"},{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
-              ;;
-            macos-arm64)
-              RUN_MACOS="true"
-              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"}]'
-              ;;
-            macos-x86_64)
-              RUN_MACOS="true"
-              MACOS_MATRIX='[{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
-              ;;
-          esac
-
-          echo "run_windows=${RUN_WINDOWS}" >> "$GITHUB_OUTPUT"
-          echo "run_macos=${RUN_MACOS}" >> "$GITHUB_OUTPUT"
-          echo "macos_matrix=${MACOS_MATRIX}" >> "$GITHUB_OUTPUT"
-          echo "edition=${EDITION}" >> "$GITHUB_OUTPUT"
-
-  build-windows:
-    name: Build Windows (x64 ${{ needs.prepare.outputs.edition }})
-    needs: prepare
-    if: needs.prepare.outputs.run_windows == 'true'
-    runs-on: windows-latest
-    env:
-      EDITION: ${{ needs.prepare.outputs.edition }}
+  build-ubuntu:
+    name: Build Ubuntu (x86_64)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Linux System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxcb1-dev \
+            libxrandr-dev \
+            libdbus-1-dev
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -110,70 +53,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x64
-
-      - name: Setup Python & Download OCR Models
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: python download_ocr_models.py
-
-      - name: Ensure Inno Setup
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 7\ISCC.exe")) {
-            choco install innosetup -y --no-progress
-          }
-
-      - name: Build Windows Package
-        shell: pwsh
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -NoIncrement -Edition $env:EDITION -SkipSign
-
-      - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-${{ env.EDITION }}
-          path: |
-            dist/${{ env.EDITION }}/*.exe
-            dist/${{ env.EDITION }}/*.zip
-
-  build-macos:
-    name: Build macOS (${{ matrix.label }} ${{ needs.prepare.outputs.edition }})
-    needs: prepare
-    if: needs.prepare.outputs.run_macos == 'true'
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.macos_matrix) }}
-    env:
-      EDITION: ${{ needs.prepare.outputs.edition }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'pnpm'
-          cache-dependency-path: apps/tauri/pnpm-lock.yaml
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-${{ matrix.arch }}
+          key: ubuntu-x64
 
       - name: Setup Python & Download OCR Models
         uses: actions/setup-python@v5
@@ -181,78 +61,62 @@ jobs:
           python-version: '3.11'
       - run: python3 download_ocr_models.py
 
-      - name: Build macOS Package
+      - name: Install & Build Frontend
         run: |
-          chmod +x build-mac.sh build_mac/*.sh scripts/*.sh
-          bash ./build-mac.sh --edition "${EDITION}" --arch "${{ matrix.arch }}" --skip-cert-check --no-pause
+          pnpm --dir apps/tauri install --frozen-lockfile
+          pnpm --dir apps/tauri run build
 
-      - name: Sign & Notarize macOS Package (Optional via Secrets)
+      - name: Build Rust Core Daemon
+        run: cargo build --release -p mesh-daemon
+
+      - name: Build Tauri Linux Bundles
         env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
-          MACOS_APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
-          MACOS_APP_PASSWORD: ${{ secrets.MACOS_APP_PASSWORD }}
+          NO_STRIP: true
         run: |
-          if [ -z "${MACOS_CERT_P12_BASE64}" ] || [ -z "${MACOS_CERT_PASSWORD}" ] || [ -z "${MACOS_SIGN_IDENTITY}" ]; then
-            echo "Apple signing secrets not configured; keeping unsigned build."
-            exit 0
-          fi
+          pnpm --dir apps/tauri tauri build --bundles deb,appimage --config '{"bundle":{"resources":["../../../models/ocr/**/*"]}}'
 
-          KEYCHAIN_PATH="${RUNNER_TEMP}/build-signing.keychain-db"
-          KEYCHAIN_PASS="lanmesh-ci-temp-keychain"
-          CERT_PATH="${RUNNER_TEMP}/signing-cert.p12"
-
-          echo "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_PATH}"
-          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-          security import "${CERT_PATH}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
-
-          cat > build_mac/config.local.sh <<EOF
-          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY}"
-          TEAM_ID="${MACOS_TEAM_ID:-}"
-          APPLE_ID="${MACOS_APPLE_ID:-}"
-          NOTARY_PROFILE="lanmesh-notary"
-          EOF
-
-          LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step4_sign_app.sh
-
-          if [ -n "${MACOS_TEAM_ID}" ] && [ -n "${MACOS_APPLE_ID}" ] && [ -n "${MACOS_APP_PASSWORD}" ]; then
-            xcrun notarytool store-credentials "lanmesh-notary" \
-              --apple-id "${MACOS_APPLE_ID}" \
-              --team-id "${MACOS_TEAM_ID}" \
-              --password "${MACOS_APP_PASSWORD}" \
-              --keychain "${KEYCHAIN_PATH}"
-            LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step5_pack_and_notarize.sh
-            LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step6_verify.sh
-          else
-            echo "Notarization secrets not fully configured; skipping notarization."
-          fi
-
-      - name: Cleanup Signing Keychain
-        if: always()
+      - name: Assemble Ubuntu Distribution Artifacts
         run: |
-          rm -f build_mac/config.local.sh
-          rm -f "${RUNNER_TEMP}/signing-cert.p12"
-          if [ -f "${RUNNER_TEMP}/build-signing.keychain-db" ]; then
-            security delete-keychain "${RUNNER_TEMP}/build-signing.keychain-db" || true
+          set -euo pipefail
+          APP_VERSION="0.1.1"
+          if [ -f "version.json" ]; then
+            EXTRACTED_VER=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' version.json | head -n 1 | cut -d'"' -f4 || true)
+            if [ -n "$EXTRACTED_VER" ]; then
+              APP_VERSION="$EXTRACTED_VER"
+            fi
           fi
 
-      - name: Upload macOS Artifacts
+          mkdir -p dist/linux
+          find target/release/bundle/deb -maxdepth 1 -type f -name "*.deb" -exec cp {} dist/linux/ \; 2>/dev/null || true
+          find target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" -exec cp {} dist/linux/ \; 2>/dev/null || true
+
+          PORTABLE_DIR="dist/linux/LanMesh-${APP_VERSION}-ubuntu-x86_64"
+          rm -rf "$PORTABLE_DIR"
+          mkdir -p "$PORTABLE_DIR"
+          cp target/release/LanMesh "$PORTABLE_DIR/LanMesh"
+          cp target/release/lan-mesh-daemon "$PORTABLE_DIR/lan-mesh-daemon"
+          chmod +x "$PORTABLE_DIR/LanMesh" "$PORTABLE_DIR/lan-mesh-daemon"
+          if [ -d "models/ocr" ]; then
+            mkdir -p "$PORTABLE_DIR/models/ocr"
+            cp -R models/ocr/* "$PORTABLE_DIR/models/ocr/" 2>/dev/null || true
+          fi
+          if [ -f "pack-config.json" ]; then
+            cp pack-config.json "$PORTABLE_DIR/pack-config.json"
+          fi
+
+          tar -czf "dist/linux/LanMesh-${APP_VERSION}-ubuntu-x86_64.tar.gz" -C dist/linux "LanMesh-${APP_VERSION}-ubuntu-x86_64"
+          rm -rf "$PORTABLE_DIR"
+          ls -lh dist/linux/
+
+      - name: Upload Ubuntu Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.arch }}-${{ env.EDITION }}
-          path: |
-            dist/${{ env.EDITION }}/*.dmg
-            dist/${{ env.EDITION }}/*.zip
+          name: ubuntu-x64
+          path: dist/linux/*
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-ubuntu]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
