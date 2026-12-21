@@ -5,30 +5,112 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Build target platform'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos
+          - macos-arm64
+          - macos-x86_64
+          - windows
+      edition:
+        description: 'Package edition (lite or full)'
+        required: true
+        default: 'lite'
+        type: choice
+        options:
+          - lite
+          - full
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Resolve Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      run_windows: ${{ steps.calc.outputs.run_windows }}
+      run_macos: ${{ steps.calc.outputs.run_macos }}
+      macos_matrix: ${{ steps.calc.outputs.macos_matrix }}
+      edition: ${{ steps.calc.outputs.edition }}
+    steps:
+      - id: calc
+        shell: bash
+        run: |
+          TARGETS="${{ inputs.targets || 'all' }}"
+          EDITION="${{ inputs.edition || 'lite' }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TARGETS="all"
+            EDITION="lite"
+          fi
+
+          RUN_WINDOWS="false"
+          RUN_MACOS="false"
+          MACOS_MATRIX="[]"
+
+          case "$TARGETS" in
+            all)
+              RUN_WINDOWS="true"
+              RUN_MACOS="true"
+              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"},{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
+              ;;
+            windows)
+              RUN_WINDOWS="true"
+              ;;
+            macos)
+              RUN_MACOS="true"
+              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"},{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
+              ;;
+            macos-arm64)
+              RUN_MACOS="true"
+              MACOS_MATRIX='[{"arch":"arm64","target":"aarch64-apple-darwin","label":"Apple Silicon"}]'
+              ;;
+            macos-x86_64)
+              RUN_MACOS="true"
+              MACOS_MATRIX='[{"arch":"x86_64","target":"x86_64-apple-darwin","label":"Intel"}]'
+              ;;
+          esac
+
+          echo "run_windows=${RUN_WINDOWS}" >> "$GITHUB_OUTPUT"
+          echo "run_macos=${RUN_MACOS}" >> "$GITHUB_OUTPUT"
+          echo "macos_matrix=${MACOS_MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "edition=${EDITION}" >> "$GITHUB_OUTPUT"
+
   build-windows:
-    name: Build Windows (x64 Lite)
+    name: Build Windows (x64 ${{ needs.prepare.outputs.edition }})
+    needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
     runs-on: windows-latest
+    env:
+      EDITION: ${{ needs.prepare.outputs.edition }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 9
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+          cache-dependency-path: apps/tauri/pnpm-lock.yaml
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
 
       - name: Setup Python & Download OCR Models
         uses: actions/setup-python@v5
@@ -43,40 +125,55 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Build Windows Lite Package
+      - name: Build Windows Package
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -NoIncrement -Edition lite -SkipSign
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -NoIncrement -Edition $env:EDITION -SkipSign
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-lite
+          name: windows-${{ env.EDITION }}
           path: |
-            dist/lite/*.exe
-            dist/lite/*.zip
+            dist/${{ env.EDITION }}/*.exe
+            dist/${{ env.EDITION }}/*.zip
 
   build-macos:
-    name: Build macOS (Apple Silicon Lite)
+    name: Build macOS (${{ matrix.label }} ${{ needs.prepare.outputs.edition }})
+    needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.macos_matrix) }}
+    env:
+      EDITION: ${{ needs.prepare.outputs.edition }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 9
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+          cache-dependency-path: apps/tauri/pnpm-lock.yaml
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
 
       - name: Setup Python & Download OCR Models
         uses: actions/setup-python@v5
@@ -84,18 +181,74 @@ jobs:
           python-version: '3.11'
       - run: python3 download_ocr_models.py
 
-      - name: Build macOS Lite Package
+      - name: Build macOS Package
         run: |
           chmod +x build-mac.sh build_mac/*.sh scripts/*.sh
-          printf '\n' | bash ./build-mac.sh --edition lite
+          bash ./build-mac.sh --edition "${EDITION}" --arch "${{ matrix.arch }}" --skip-cert-check --no-pause
+
+      - name: Sign & Notarize macOS Package (Optional via Secrets)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+          MACOS_APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
+          MACOS_APP_PASSWORD: ${{ secrets.MACOS_APP_PASSWORD }}
+        run: |
+          if [ -z "${MACOS_CERT_P12_BASE64}" ] || [ -z "${MACOS_CERT_PASSWORD}" ] || [ -z "${MACOS_SIGN_IDENTITY}" ]; then
+            echo "Apple signing secrets not configured; keeping unsigned build."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build-signing.keychain-db"
+          KEYCHAIN_PASS="lanmesh-ci-temp-keychain"
+          CERT_PATH="${RUNNER_TEMP}/signing-cert.p12"
+
+          echo "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+
+          cat > build_mac/config.local.sh <<EOF
+          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY}"
+          TEAM_ID="${MACOS_TEAM_ID:-}"
+          APPLE_ID="${MACOS_APPLE_ID:-}"
+          NOTARY_PROFILE="lanmesh-notary"
+          EOF
+
+          LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step4_sign_app.sh
+
+          if [ -n "${MACOS_TEAM_ID}" ] && [ -n "${MACOS_APPLE_ID}" ] && [ -n "${MACOS_APP_PASSWORD}" ]; then
+            xcrun notarytool store-credentials "lanmesh-notary" \
+              --apple-id "${MACOS_APPLE_ID}" \
+              --team-id "${MACOS_TEAM_ID}" \
+              --password "${MACOS_APP_PASSWORD}" \
+              --keychain "${KEYCHAIN_PATH}"
+            LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step5_pack_and_notarize.sh
+            LANMESH_ARCH="${{ matrix.arch }}" LANMESH_EDITION="${EDITION}" ./build_mac/step6_verify.sh
+          else
+            echo "Notarization secrets not fully configured; skipping notarization."
+          fi
+
+      - name: Cleanup Signing Keychain
+        if: always()
+        run: |
+          rm -f build_mac/config.local.sh
+          rm -f "${RUNNER_TEMP}/signing-cert.p12"
+          if [ -f "${RUNNER_TEMP}/build-signing.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/build-signing.keychain-db" || true
+          fi
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-lite
+          name: macos-${{ matrix.arch }}-${{ env.EDITION }}
           path: |
-            dist/lite/*.dmg
-            dist/lite/*.zip
+            dist/${{ env.EDITION }}/*.dmg
+            dist/${{ env.EDITION }}/*.zip
 
   publish-release:
     name: Publish GitHub Release

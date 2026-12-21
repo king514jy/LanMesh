@@ -161,8 +161,24 @@ export const useWindowStore = defineStore("window", () => {
   async function hideWindow() {
     try {
       const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-      await getCurrentWebviewWindow().hide();
-    } catch (_) {}
+      const win = getCurrentWebviewWindow();
+      if (win.label === "main") {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("hide_main_window");
+        return;
+      }
+      if (win.label === "mini") {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("close_mini_window");
+        return;
+      }
+      await win.hide();
+    } catch (_) {
+      try {
+        const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+        await getCurrentWebviewWindow().hide();
+      } catch (_) {}
+    }
   }
 
   async function showCapsule() {

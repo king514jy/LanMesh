@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 APP = HERE.parents[1]
 SOURCE = HERE / "lanmesh-crab-blue-1024.png"
 FITTED = HERE / "lanmesh-crab-blue-icon-1024.png"
+MACOS_MASTER = HERE / "lanmesh-crab-blue-macos-1024.png"
 ICONS = APP / "src-tauri/icons"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
 
@@ -31,6 +32,31 @@ def copy_asset(source, destination):
     replacement = destination.with_name(destination.name + ".new")
     shutil.copyfile(source, replacement)
     replacement.replace(destination)
+
+
+def build_macos_white_icon(cropped: Image.Image) -> Image.Image:
+    """Build a 1024x1024 macOS icon with a pure white squircle tile."""
+    ss = 4
+    tile_hi = Image.new("RGBA", (824 * ss, 824 * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(tile_hi)
+    draw.rounded_rectangle(
+        (0, 0, 824 * ss - 1, 824 * ss - 1),
+        radius=185 * ss,
+        fill=(255, 255, 255, 255),
+    )
+    tile = tile_hi.resize((824, 824), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    canvas.paste(tile, (100, 100), tile)
+
+    crab_scale = 640 / max(cropped.size)
+    crab = cropped.resize(
+        (round(cropped.width * crab_scale), round(cropped.height * crab_scale)),
+        Image.Resampling.LANCZOS,
+    )
+    crab_layer = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    crab_layer.paste(crab, ((1024 - crab.width) // 2, (1024 - crab.height) // 2))
+    return Image.alpha_composite(canvas, crab_layer)
 
 
 def main():
@@ -67,6 +93,14 @@ def main():
                 destination = ICONS / asset.relative_to(output)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 copy_asset(asset, destination)
+
+    macos_icon = build_macos_white_icon(cropped)
+    save_image(macos_icon, MACOS_MASTER)
+    with tempfile.TemporaryDirectory(prefix="icon-mac-export-", dir=HERE) as mac_temp:
+        mac_out = Path(mac_temp)
+        subprocess.run([str(cli), "icon", str(MACOS_MASTER), "--output", str(mac_out)], check=True)
+        copy_asset(mac_out / "icon.icns", ICONS / "icon.icns")
+
     # Include exact Windows DPI sizes that the default CLI export omits.
     save_image(master, ICONS / "icon.ico", sizes=[(size, size) for size in SIZES])
     for size in SIZES:
@@ -74,7 +108,9 @@ def main():
     for filename, size in [("app-icon.png", 512), ("favicon.png", 32)]:
         save_image(master.resize((size, size), Image.Resampling.LANCZOS), APP / "public" / filename)
     copy_asset(ICONS / "icon.ico", APP / "public/favicon.ico")
-    copy_asset(FITTED, APP / "src/themes/packages/tide/assets/home/logo.png")
+    tide_logo_dir = APP / "src/themes/packages/tide/assets/home"
+    if tide_logo_dir.exists():
+        copy_asset(FITTED, tide_logo_dir / "logo.png")
 
     preview = Image.new("RGB", (720, 240), "#f4f4f5")
     draw = ImageDraw.Draw(preview)

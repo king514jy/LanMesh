@@ -289,6 +289,8 @@ pub fn show_mini_window_inner(app: &tauri::AppHandle) {
 
         let _ = window.set_always_on_top(false);
         let _ = window.set_skip_taskbar(false);
+        #[cfg(target_os = "macos")]
+        let _ = window.set_visible_on_all_workspaces(false);
         let _ = window.set_shadow(true);
         let _ = window.set_resizable(false);
         let _ = window.set_min_size(Some(tauri::Size::Logical(mini_size)));
@@ -342,6 +344,8 @@ pub fn show_capsule_window_inner(app: &tauri::AppHandle) {
 
         let _ = window.set_always_on_top(true);
         let _ = window.set_skip_taskbar(true);
+        #[cfg(target_os = "macos")]
+        let _ = window.set_visible_on_all_workspaces(true);
         let _ = window.set_shadow(false);
         let _ = window.set_resizable(false);
         let _ = window.set_min_size(Some(tauri::Size::Logical(capsule_size)));
@@ -381,6 +385,8 @@ pub fn close_mini_window_inner(app: &tauri::AppHandle) {
         let _ = window.hide();
         let _ = app.emit("capsule-mode", "hidden");
     }
+    #[cfg(target_os = "macos")]
+    sync_macos_dock_visibility(app, None);
 }
 
 pub fn expand_mini_window_inner(app: &tauri::AppHandle) {
@@ -433,6 +439,19 @@ fn set_macos_dock_visible(app: &tauri::AppHandle, visible: bool) {
     let _ = app.set_activation_policy(policy);
 }
 
+#[cfg(target_os = "macos")]
+fn sync_macos_dock_visibility(app: &tauri::AppHandle, excluding_label: Option<&str>) {
+    let has_visible_dock_window = app.webview_windows().iter().any(|(label, w)| {
+        if excluding_label == Some(label.as_str()) {
+            return false;
+        }
+        let is_dock_eligible =
+            label == "main" || label == "guide" || label.starts_with("plugin__");
+        is_dock_eligible && w.is_visible().unwrap_or(false)
+    });
+    set_macos_dock_visible(app, has_visible_dock_window);
+}
+
 pub fn show_main_window_inner(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     set_macos_dock_visible(app, true);
@@ -481,14 +500,20 @@ pub fn show_main_window_inner(app: &tauri::AppHandle) {
     }
 }
 
+pub fn hide_main_window_inner(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    #[cfg(target_os = "macos")]
+    sync_macos_dock_visibility(app, Some("main"));
+}
+
 pub fn toggle_main_window_inner(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let is_visible = window.is_visible().unwrap_or(false);
         let is_minimized = window.is_minimized().unwrap_or(false);
         if is_visible && !is_minimized {
-            let _ = window.hide();
-            #[cfg(target_os = "macos")]
-            set_macos_dock_visible(app, false);
+            hide_main_window_inner(app);
         } else {
             show_main_window_inner(app);
         }
@@ -499,6 +524,8 @@ pub fn switch_to_mini_inner(app: &tauri::AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
         let _ = main_window.hide();
     }
+    #[cfg(target_os = "macos")]
+    sync_macos_dock_visibility(app, Some("main"));
     show_mini_window_inner(app);
 }
 
@@ -642,6 +669,11 @@ fn show_mini_window(app: tauri::AppHandle) {
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) {
     show_main_window_inner(&app);
+}
+
+#[tauri::command]
+fn hide_main_window(app: tauri::AppHandle) {
+    hide_main_window_inner(&app);
 }
 
 #[tauri::command]
@@ -875,7 +907,105 @@ pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
         }
     });
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        use objc2::rc::autoreleasepool;
+        use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSWorkspace};
+        use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+
+        let self_pid = std::process::id() as i32;
+        let mut last_change_count: Option<isize> = None;
+        let mut is_dragging = false;
+
+        loop {
+            if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+
+            let left_down =
+                CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, CGMouseButton::Left);
+
+            std::thread::sleep(std::time::Duration::from_millis(
+                if left_down || is_dragging { 30 } else { 100 },
+            ));
+
+            if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+
+            let state = app.state::<WindowStateManager>();
+            if !state.drag_sensing_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                if is_dragging {
+                    is_dragging = false;
+                    let app_handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        hide_capsule_window_inner(&app_handle);
+                    });
+                    let _ = app.emit("global-drag-state", false);
+                }
+                continue;
+            }
+
+            autoreleasepool(|pool| {
+                let pb = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
+                let cur_change_count = pb.changeCount();
+
+                if last_change_count.is_none() {
+                    last_change_count = Some(cur_change_count);
+                    return;
+                }
+
+                if !left_down {
+                    last_change_count = Some(cur_change_count);
+                    if is_dragging {
+                        is_dragging = false;
+                        let _ = app.emit("global-drag-state", false);
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                        let app_handle = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            hide_capsule_window_inner(&app_handle);
+                        });
+                    }
+                    return;
+                }
+
+                if !is_dragging && Some(cur_change_count) != last_change_count {
+                    let has_file_type = pb
+                        .types()
+                        .map(|types| {
+                            types.iter().any(|t| {
+                                let s = unsafe { t.to_str(pool) };
+                                s == "public.file-url" || s == "NSFilenamesPboardType"
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    let is_self_frontmost = NSWorkspace::sharedWorkspace()
+                        .frontmostApplication()
+                        .map(|a| a.processIdentifier() == self_pid)
+                        .unwrap_or(false);
+
+                    let is_main_focused = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_focused().ok())
+                        .unwrap_or(false);
+
+                    if has_file_type && !is_self_frontmost && !is_main_focused {
+                        is_dragging = true;
+                        let app_handle = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            show_capsule_window_inner(&app_handle);
+                        });
+                        let _ = app.emit("global-drag-state", true);
+                    } else {
+                        last_change_count = Some(cur_change_count);
+                    }
+                }
+            });
+        }
+    });
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = app;
     }
@@ -1136,10 +1266,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(WindowStateManager::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            show_main_window_inner(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1167,6 +1294,7 @@ pub fn run() {
             switch_to_main,
             show_mini_window,
             show_main_window,
+            hide_main_window,
             toggle_mini_window,
             toggle_main_window,
             get_window_mode,
@@ -1327,24 +1455,28 @@ pub fn run() {
                 if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
                     notify_daemon_plugin_window_closed(label.to_string());
                 }
+                if matches!(event, WindowEvent::Destroyed) {
+                    #[cfg(target_os = "macos")]
+                    sync_macos_dock_visibility(window.app_handle(), Some(label));
+                }
                 return;
             }
             // 独立教程窗：点 × 直接真实关闭销毁，不隐藏到托盘
             if label == "guide" {
+                if matches!(event, WindowEvent::Destroyed) {
+                    #[cfg(target_os = "macos")]
+                    sync_macos_dock_visibility(window.app_handle(), Some(label));
+                }
                 return;
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
-                let state = app.state::<WindowStateManager>();
-                if label == "mini" {
-                    state.is_mini_expanded.store(false, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app.emit("capsule-mode", "hidden");
-                }
-                // 点击关闭按钮时，隐藏到托盘而非杀死进程，零功耗休眠
-                let _ = window.hide();
-                #[cfg(target_os = "macos")]
                 if label == "main" {
-                    set_macos_dock_visible(app, false);
+                    hide_main_window_inner(app);
+                } else if label == "mini" {
+                    close_mini_window_inner(app);
+                } else {
+                    let _ = window.hide();
                 }
                 api.prevent_close();
             }
