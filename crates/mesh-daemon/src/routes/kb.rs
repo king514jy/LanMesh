@@ -1,0 +1,769 @@
+use axum::{
+    extract::{Path, Query, State},
+    response::Json,
+};
+use mesh_core::{
+    KbDocumentDto, KbHyperedgeDto, KbOverviewDto, KbSearchResult, KbStatsDto, MeshDatabase,
+    JevIntentParser, KbSearchIntent, KbOrganizer,
+};
+use mesh_protocol::rest::{AiExecuteRequest, ApiResponse};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tracing::{info, warn};
+
+use crate::state::DaemonState;
+
+#[derive(Debug, Deserialize)]
+pub struct KbSearchRequest {
+    pub query: String,
+    pub limit: Option<usize>,
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KbSearchResponse {
+    pub intent: KbSearchIntent,
+    pub total: usize,
+    pub hits: Vec<KbSearchResult>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KbDocEnriched {
+    #[serde(flatten)]
+    pub doc: KbDocumentDto,
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KbCardEnriched {
+    #[serde(flatten)]
+    pub card: mesh_core::KbDocumentCardDto,
+    pub format: String,
+    pub file_path: Option<String>,
+}
+
+fn matches_media_filter(format: &str, media_type: &str) -> bool {
+    let f = format.trim().to_lowercase();
+    let is_img = f == "image" || matches!(f.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic" | "gif" | "bmp");
+    let is_vid = f == "video" || matches!(f.as_str(), "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v");
+    match media_type {
+        "image" => is_img,
+        "video" => is_vid,
+        "doc" => !is_img && !is_vid,
+        _ => true,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KbHyperedgesQuery {
+    pub file_hash: Option<String>,
+}
+
+/// POST /api/v1/kb/search - 自然语言与强类型意图全文多跳检索
+pub async fn search_kb_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<KbSearchRequest>,
+) -> Json<ApiResponse<KbSearchResponse>> {
+    let raw_query = payload.query.trim();
+    if raw_query.is_empty() {
+        return Json(ApiResponse::err(400, "Search query cannot be empty"));
+    }
+
+    let limit = payload.limit.unwrap_or(20).clamp(1, 100);
+    let media_type = payload
+        .media_type
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    let fetch_limit = if media_type == "all" { limit } else { (limit * 4).clamp(60, 200) };
+
+    // 1. Jev 强类型意图毫秒级零幻觉解析
+    let intent = JevIntentParser::parse(raw_query);
+
+    // 2. 执行 SQLite FTS5 BM25 检索并关联 SAG 超边（下沉至 spawn_blocking，绝不阻塞 Tokio worker）
+    let conn_ref = state.content_read_conn.clone();
+    let query_owned = raw_query.to_string();
+    let media_filter_owned = media_type.clone();
+    let search_res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        let mut hits = MeshDatabase::search_kb_documents(&conn, &query_owned, fetch_limit)?;
+        if media_filter_owned != "all" {
+            hits.retain(|h| matches_media_filter(&h.format, &media_filter_owned));
+            hits.truncate(limit);
+        }
+        Ok::<_, anyhow::Error>(hits)
+    })
+    .await;
+
+    match search_res {
+        Ok(Ok(hits)) => {
+            info!(
+                "[LAN_INTERACTION] KB_SEARCH: query='{}', intent_keywords={:?}, results_count={}",
+                raw_query, intent.keywords, hits.len()
+            );
+            Json(ApiResponse::ok(KbSearchResponse {
+                total: hits.len(),
+                intent,
+                hits,
+            }))
+        }
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("KB search failed: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("KB search task error: {}", e))),
+    }
+}
+
+/// GET /api/v1/kb/documents/:file_hash - 获取文档排版 Markdown 正文（附带原文件路径）
+pub async fn get_kb_document_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(file_hash): Path<String>,
+) -> (axum::http::StatusCode, Json<ApiResponse<Option<KbDocEnriched>>>) {
+    let conn_ref = state.content_read_conn.clone();
+    let doc_res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        let doc = MeshDatabase::get_kb_document(&conn, &file_hash)?;
+        let file_path: Option<String> = conn
+            .query_row(
+                "SELECT file_path FROM files WHERE file_hash = ?1 LIMIT 1",
+                rusqlite::params![&file_hash],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok::<_, anyhow::Error>(doc.map(|d| KbDocEnriched { doc: d, file_path }))
+    })
+    .await;
+
+    match doc_res {
+        Ok(Ok(Some(doc))) => (axum::http::StatusCode::OK, Json(ApiResponse::ok(Some(doc)))),
+        Ok(Ok(None)) => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(ApiResponse::err(404, "Knowledge base document not found")),
+        ),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::err(500, e.to_string())),
+        ),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::err(500, e.to_string())),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct KbSyncRequest {
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KbStatsResponse {
+    #[serde(flatten)]
+    pub stats: KbStatsDto,
+    pub queue_size: usize,
+}
+
+static KB_STATS_CACHE: tokio::sync::RwLock<Option<(std::time::Instant, KbStatsDto)>> =
+    tokio::sync::RwLock::const_new(None);
+
+/// GET /api/v1/kb/stats - 获取知识库整体统计（覆盖索引毫秒级查询 + 30 秒缓存 + spawn_blocking）
+pub async fn get_kb_stats_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<KbStatsResponse>> {
+    let queue_size = state.kb_worker.get().map(|w| w.get_queue_size()).unwrap_or(0);
+
+    if let Some((instant, ref cached)) = *KB_STATS_CACHE.read().await {
+        if instant.elapsed() < std::time::Duration::from_secs(30) {
+            return Json(ApiResponse::ok(KbStatsResponse {
+                stats: cached.clone(),
+                queue_size,
+            }));
+        }
+    }
+
+    let conn_ref = state.content_read_conn.clone();
+    let stats_res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        MeshDatabase::get_kb_stats(&conn)
+    })
+    .await;
+
+    match stats_res {
+        Ok(Ok(stats)) => {
+            let mut w = KB_STATS_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), stats.clone()));
+            Json(ApiResponse::ok(KbStatsResponse { stats, queue_size }))
+        }
+        Ok(Err(e)) => Json(ApiResponse::err(500, e.to_string())),
+        Err(e) => Json(ApiResponse::err(500, e.to_string())),
+    }
+}
+
+/// POST /api/v1/kb/sync - 触发对指定或所有共享目录的静默建库同步
+pub async fn trigger_kb_sync_handler(
+    State(state): State<Arc<DaemonState>>,
+    payload: Option<Json<KbSyncRequest>>,
+) -> Json<ApiResponse<usize>> {
+    let mut total_enqueued = 0;
+    if let Some(worker) = state.kb_worker.get() {
+        if let Some(Json(req)) = payload {
+            if let Some(dir) = req.directory {
+                let path = std::path::PathBuf::from(dir);
+                if path.exists() {
+                    total_enqueued += worker.enqueue_directory(&path);
+                }
+            }
+        }
+
+        if total_enqueued == 0 {
+            let shares = {
+                let cfg = state.config.lock().unwrap();
+                cfg.shared_directories.clone()
+            };
+            for share in shares {
+                let path = std::path::PathBuf::from(share);
+                if path.exists() {
+                    total_enqueued += worker.enqueue_directory(&path);
+                }
+            }
+        }
+    }
+
+    info!("[LAN_INTERACTION] KB_SYNC_TRIGGERED: Enqueued {} documents for indexing", total_enqueued);
+    Json(ApiResponse::ok(total_enqueued))
+}
+
+/// GET /api/v1/kb/hyperedges - 查询知识图谱超边列表
+pub async fn get_kb_hyperedges_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<KbHyperedgesQuery>,
+) -> Json<ApiResponse<Vec<KbHyperedgeDto>>> {
+    let conn_ref = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<KbHyperedgeDto>> {
+        let conn = conn_ref.lock().unwrap();
+        if let Some(ref hash) = query.file_hash {
+            MeshDatabase::query_hyperedges_for_file(&conn, hash)
+        } else {
+            let mut stmt = conn.prepare("SELECT edge_id, edge_type, edge_name, weight, member_hashes_json, metadata_json, created_at, updated_at FROM kb_hyperedges ORDER BY updated_at DESC LIMIT 50")?;
+            let rows = stmt.query_map([], |row| {
+                let hashes_str: String = row.get(4)?;
+                let meta_str: Option<String> = row.get(5)?;
+                Ok(KbHyperedgeDto {
+                    edge_id: row.get(0)?,
+                    edge_type: row.get(1)?,
+                    edge_name: row.get(2)?,
+                    weight: row.get::<_, f64>(3)? as f32,
+                    member_hashes: serde_json::from_str(&hashes_str).unwrap_or_default(),
+                    metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?;
+            Ok(rows.flatten().collect())
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(list)) => Json(ApiResponse::ok(list)),
+        Ok(Err(e)) => Json(ApiResponse::err(500, e.to_string())),
+        Err(e) => Json(ApiResponse::err(500, e.to_string())),
+    }
+}
+
+static MODEL_CACHE: tokio::sync::RwLock<Option<(std::time::Instant, Option<(String, String)>)>> =
+    tokio::sync::RwLock::const_new(None);
+static OVERVIEW_CACHE: tokio::sync::RwLock<Option<(std::time::Instant, KbOverviewDto)>> =
+    tokio::sync::RwLock::const_new(None);
+static OVERVIEW_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 后台静默预热/刷新“知识大厅”全景快照缓存（绝不阻塞前台 HTTP 请求）
+pub fn spawn_background_overview_refresh(state: Arc<DaemonState>) {
+    if OVERVIEW_REFRESHING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let conn_arc = state.content_read_conn.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let conn = mesh_core::lock_conn_safe(&conn_arc);
+            KbOrganizer::build_overview(&conn)
+        })
+        .await;
+
+        if let Ok(Ok(overview)) = res {
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), overview));
+        }
+        OVERVIEW_REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+/// 知识库内容/卡片/分类变更后，立即失效全景缓存、后台重算并广播 WebSocket 事件通知前端自动刷新
+pub fn notify_kb_updated(state: Arc<DaemonState>, reason: impl Into<String>) {
+    let reason = reason.into();
+    tokio::spawn(async move {
+        {
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = None;
+        }
+        let conn_arc = state.content_read_conn.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let conn = mesh_core::lock_conn_safe(&conn_arc);
+            KbOrganizer::build_overview(&conn)
+        })
+        .await;
+
+        if let Ok(Ok(overview)) = res {
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), overview));
+        }
+        let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::KbUpdated { reason });
+    });
+}
+
+/// 探测当前系统是否有可用的大模型 (本地 Slot、本地 Ollama、第三方 Provider 或局域网算力代工节点)
+pub async fn detect_available_ai_model(state: &DaemonState) -> Option<(String, String)> {
+    if let Some((instant, ref opt)) = *MODEL_CACHE.read().await {
+        if instant.elapsed() < std::time::Duration::from_secs(15) {
+            return opt.clone();
+        }
+    }
+
+    let detected = detect_available_ai_model_inner(state).await;
+    let mut w = MODEL_CACHE.write().await;
+    *w = Some((std::time::Instant::now(), detected.clone()));
+    detected
+}
+
+async fn detect_available_ai_model_inner(state: &DaemonState) -> Option<(String, String)> {
+    // 1. 🌟 检查局域网协同加速策略：如果本机未开启本地加速计算 (enable_compute == false)，且局域网内有开启了加速的算力节点 (例如对端 RTX 2060 开启了协助)
+    // 优先将文档阅读与分析外溢至局域网空闲算力节点计算，保护本机日常流畅与前台性能
+    let local_compute_enabled = {
+        let cfg = state.config.lock().unwrap();
+        cfg.enable_compute
+    };
+
+    if !local_compute_enabled {
+        for peer in state.peers.get_peers() {
+            if let Some(ref cw) = peer.capabilities.compute_worker {
+                if cw.enabled {
+                    // 优先选用纯文本模型 (如 qwen2.5:3b / qwen2.5:7b)，避免使用多模态视觉模型 (如 qwen2.5vl) 增加不必要的视觉编码器加载开销
+                    let model = cw
+                        .installed_models
+                        .iter()
+                        .find(|m| {
+                            let lower = m.to_lowercase();
+                            !lower.contains("vl")
+                                && !lower.contains("vision")
+                                && !lower.contains("moondream")
+                        })
+                        .cloned()
+                        .or_else(|| cw.installed_models.first().cloned())
+                        .unwrap_or_else(|| "lan_compute_worker".to_string());
+                    info!(
+                        "[KB_AI] 本机未开启本地加速计算，自动将 AI 阅读调度至局域网算力节点 [{}] ({}:{}, model={}) 协同加速",
+                        peer.name, peer.ip, peer.port, model
+                    );
+                    return Some((format!("peer:{}", peer.node_id), model));
+                }
+            }
+        }
+    }
+
+    // 2. 检查槽位绑定 (优先使用 "doc_reading", "summary", "chat", "general")
+    // 注意：AI 槽位绑定存储在 lanmesh_core.db 中，必须使用 core_read_conn
+    if let Ok(conn) = state.core_read_conn.lock() {
+        if let Ok(slots) = MeshDatabase::list_ai_slot_bindings(&conn) {
+            for slot_id in &["doc_reading", "summary", "chat", "general"] {
+                if let Some(binding) = slots.iter().find(|s| s.slot_id == *slot_id) {
+                    if !binding.model_name.trim().is_empty() {
+                        return Some((binding.provider_id.clone(), binding.model_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 检查本地是否有已安装的 Ollama 模型
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+        .unwrap_or_default();
+
+    if let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("models").and_then(|m| m.as_array()) {
+                    if let Some(first_model) = arr.first().and_then(|m| m.get("name")).and_then(|n| n.as_str()) {
+                        return Some(("ollama_local".to_string(), first_model.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 检查已配置且启用的第三方 Provider (如 DeepSeek, OpenAI)
+    if let Ok(conn) = state.core_read_conn.lock() {
+        if let Ok(providers) = MeshDatabase::list_ai_providers(&conn) {
+            for p in &providers {
+                if p.enabled && p.driver_type == "openai_compatible" {
+                    if let Some(ref key) = p.api_key {
+                        if !key.trim().is_empty() {
+                            let model = if p.name.to_lowercase().contains("deepseek") {
+                                "deepseek-chat"
+                            } else {
+                                "gpt-4o-mini"
+                            };
+                            return Some((p.id.clone(), model.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 兜底检查局域网内是否有在线且启用的算力协助节点
+    for peer in state.peers.get_peers() {
+        if let Some(ref cw) = peer.capabilities.compute_worker {
+            if cw.enabled {
+                let model = cw.installed_models.first().cloned().unwrap_or_else(|| "lan_compute_worker".to_string());
+                return Some((format!("peer:{}", peer.node_id), model));
+            }
+        }
+    }
+
+    None
+}
+
+/// GET /api/v1/kb/overview - 获取“知识大厅”全景概览（Stale-While-Revalidate：有缓存毫秒级秒返 + 后台静默刷新）
+pub async fn get_kb_overview_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<KbOverviewDto>> {
+    // 1. 优先命中内存快照缓存（Stale-While-Revalidate）：只要有缓存立刻秒返，若超过 30 秒则在后台静默刷新
+    {
+        let cache = OVERVIEW_CACHE.read().await;
+        if let Some((instant, ref ov)) = *cache {
+            let cached = ov.clone();
+            if instant.elapsed() >= std::time::Duration::from_secs(30) {
+                spawn_background_overview_refresh(state.clone());
+            }
+            return Json(ApiResponse::ok(cached));
+        }
+    }
+
+    // 2. 首次无缓存：直接构建并返回，同时写入缓存（不再同步等待耗时的 Ollama 网络探测）
+    let conn_arc = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = conn_arc.lock().unwrap();
+        KbOrganizer::build_overview(&conn)
+    }).await;
+
+    match res {
+        Ok(Ok(overview)) => {
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), overview.clone()));
+            Json(ApiResponse::ok(overview))
+        }
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to build KB overview: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
+    }
+}
+
+/// GET /api/v1/kb/topics/:topic_id/documents - 获取指定业务主题分类下的所有文档
+pub async fn get_topic_documents_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(topic_id): Path<String>,
+) -> Json<ApiResponse<Vec<KbDocumentDto>>> {
+    let conn_ref = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        MeshDatabase::get_topic_documents(&conn, &topic_id)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(docs)) => Json(ApiResponse::ok(docs)),
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to get topic documents: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
+    }
+}
+
+/// POST /api/v1/kb/overview/refresh - 重新汇总知识库统计与主题概览（不触发旧规则假主题）
+pub async fn refresh_kb_overview_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<KbOverviewDto>> {
+    let conn_ref = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        KbOrganizer::build_overview(&conn)
+    })
+    .await;
+    match res {
+        Ok(Ok(overview)) => {
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), overview.clone()));
+            Json(ApiResponse::ok(overview))
+        }
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to build overview: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
+    }
+}
+
+/// POST /api/v1/kb/overview/refine - 调度大模型对知识库进行全局深度提炼与洞察总结
+pub async fn refine_kb_overview_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<KbOverviewDto>> {
+    let available_model = detect_available_ai_model(&state).await;
+    let (provider_id, model_name) = match available_model {
+        Some(m) => m,
+        None => {
+            return Json(ApiResponse::err(
+                400,
+                "未检测到可用的本地 Ollama 模型、第三方大模型 API 或局域网算力代工节点。请先配置 AI 服务。"
+            ));
+        }
+    };
+
+    // 提取知识库统计、核心主题与高频实体
+    let (stats, topics, top_entities, sample_docs) = {
+        let conn = state.content_read_conn.lock().unwrap();
+        let stats = match MeshDatabase::get_kb_stats(&conn) {
+            Ok(s) => s,
+            Err(e) => return Json(ApiResponse::err(500, format!("获取知识库统计失败: {}", e))),
+        };
+        let topics = MeshDatabase::list_topics(&conn).unwrap_or_default();
+        let top_entities = MeshDatabase::get_top_hyperedges(&conn, 8).unwrap_or_default();
+        let sample_docs = MeshDatabase::list_all_kb_document_summaries(&conn).unwrap_or_default();
+        (stats, topics, top_entities, sample_docs)
+    };
+
+    if stats.total_documents == 0 {
+        return Json(ApiResponse::err(400, "知识库当前暂无文档，请先添加共享目录并等待扫描完成"));
+    }
+
+    // 采样前 6 篇有代表性的文档构建 Prompt 上下文
+    let mut docs_context = String::new();
+    for (i, (_hash, title, format, preview, char_count)) in sample_docs.iter().take(6).enumerate() {
+        let snippet: String = preview.chars().take(120).collect();
+        docs_context.push_str(&format!(
+            "{}. 《{}》[{}] ({}字符): {}\n",
+            i + 1,
+            title,
+            format,
+            char_count,
+            snippet
+        ));
+    }
+
+    let topic_names: Vec<String> = topics.iter().filter(|t| t.doc_count > 0).map(|t| t.name.clone()).collect();
+    let entity_names: Vec<String> = top_entities.iter().map(|e| e.edge_name.clone()).collect();
+
+    let prompt = format!(
+        "你是一个专业的去中心化知识库智能分析官。以下是当前设备已索引的部分核心知识库文档与实体特征：\n\n\
+        【基础指标】共计 {} 篇文档，累计约 {} 字符，核心主题分布：{}\n\
+        【高频关联实体/超边】：{}\n\n\
+        【文档样本摘要】：\n{}\n\n\
+        请结合以上内容，输出一段高水准、通俗易懂的「全局宏观知识全景简报与深度业务洞察」（字数约 150-250 字）。\n\
+        要求：\n\
+        1. 概述本设备的知识资产结构和核心业务/技术沉淀重心；\n\
+        2. 提炼出 2~3 个最具代表性的重点方向或关键价值；\n\
+        3. 语言专业、精炼凝练、条理分明，不要包含任何口头禅或寒暄。",
+        stats.total_documents,
+        stats.total_chars,
+        topic_names.join("、"),
+        entity_names.join("、"),
+        docs_context
+    );
+
+    let system_prompt = "你是一个严谨客观的知识工程专家，擅长从非结构化多格式文档库中萃取宏观洞察与领域沉淀。直接输出精炼简报，禁止废话。".to_string();
+
+    let req = AiExecuteRequest {
+        slot_id: Some("doc_reading".to_string()),
+        provider_id: if provider_id == "ollama_local" { None } else { Some(provider_id.clone()) },
+        model_name: Some(model_name.clone()),
+        prompt,
+        system_prompt: Some(system_prompt),
+        priority: 10, // VIP 用户点击优先执行
+        temperature: Some(0.3),
+        max_tokens: Some(600),
+    };
+
+    info!(
+        "[KB_AI_REFINE] Launching AI deep refinement with model: {} (provider: {})",
+        model_name, provider_id
+    );
+
+    let execute_res = state.ai_dispatcher.execute(req).await;
+    match execute_res {
+        Ok(res) => {
+            if !res.success {
+                let err_msg = res.error.unwrap_or_else(|| "AI model execution returned unsuccessful".to_string());
+                return Json(ApiResponse::err(500, format!("AI 模型深度萃取失败: {}", err_msg)));
+            }
+            let cleaned = crate::ai_dispatcher::clean_think_tags(&res.output_text);
+            let final_summary = if cleaned.is_empty() {
+                res.output_text
+            } else {
+                cleaned
+            };
+            let actual_model = if res.model_used.is_empty() { model_name } else { res.model_used };
+
+            let now = chrono::Utc::now().timestamp_millis();
+            let new_digest = mesh_core::KbDigestDto {
+                summary_text: final_summary,
+                total_docs: stats.total_documents,
+                total_chars: stats.total_chars,
+                top_topics: topic_names,
+                top_entities: entity_names,
+                generated_at: now,
+                is_ai_refined: true,
+                refinement_model: Some(actual_model),
+                has_available_model: true,
+            };
+
+            // 持久化保存
+            {
+                let conn = mesh_core::lock_conn_safe(&state.content_conn);
+                if let Err(e) = MeshDatabase::save_digest(&conn, &new_digest) {
+                    warn!("[KB_AI_REFINE] Failed to save AI refined digest: {}", e);
+                }
+            }
+
+            // 重新组装并返回 overview
+            let mut overview = {
+                let conn = state.content_read_conn.lock().unwrap();
+                KbOrganizer::build_overview(&conn).unwrap_or_else(|_| KbOverviewDto {
+                    digest: Some(new_digest),
+                    topics,
+                    top_entities,
+                    recent_timeline: Vec::new(),
+                    stats,
+                })
+            };
+            if let Some(ref mut d) = overview.digest {
+                d.has_available_model = true;
+            }
+            let mut w = OVERVIEW_CACHE.write().await;
+            *w = Some((std::time::Instant::now(), overview.clone()));
+            Json(ApiResponse::ok(overview))
+        }
+        Err(e) => {
+            warn!("[KB_AI_REFINE] AI execution failed: {}", e);
+            Json(ApiResponse::err(500, format!("AI 模型深度萃取失败: {}", e)))
+        }
+    }
+}
+
+/// GET /api/v1/kb/cards?limit=50&offset=0
+pub async fn list_kb_cards_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Json<ApiResponse<Vec<KbCardEnriched>>> {
+    let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+    let offset = params.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+
+    let conn_ref = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        let cards = MeshDatabase::list_document_cards(&conn, limit, offset)?;
+        let mut enriched = Vec::with_capacity(cards.len());
+        for card in cards {
+            let format: String = conn
+                .query_row(
+                    "SELECT format FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![&card.file_hash],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "doc".to_string());
+            let file_path: Option<String> = conn
+                .query_row(
+                    "SELECT file_path FROM files WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![&card.file_hash],
+                    |r| r.get(0),
+                )
+                .ok();
+            enriched.push(KbCardEnriched {
+                card,
+                format,
+                file_path,
+            });
+        }
+        Ok::<_, anyhow::Error>(enriched)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(cards)) => Json(ApiResponse::ok(cards)),
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to list KB cards: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
+    }
+}
+
+/// GET /api/v1/kb/card/:hash
+pub async fn get_kb_card_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(hash): Path<String>,
+) -> Json<ApiResponse<Option<mesh_core::KbDocumentCardDto>>> {
+    let conn_ref = state.content_read_conn.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = conn_ref.lock().unwrap();
+        MeshDatabase::get_document_card(&conn, &hash)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(card)) => Json(ApiResponse::ok(card)),
+        Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to get KB card: {}", e))),
+        Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
+    }
+}
+
+/// GET /api/v1/kb/agentic_status
+pub async fn get_agentic_kb_status_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<crate::agentic_kb_worker::AgenticKbStatusDto>> {
+    if let Some(worker) = state.agentic_kb_worker.get() {
+        Json(ApiResponse::ok(worker.get_status()))
+    } else {
+        Json(ApiResponse::err(503, "Agentic KB Worker not ready".to_string()))
+    }
+}
+
+/// POST /api/v1/kb/agentic_trigger
+pub async fn trigger_agentic_kb_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<String>> {
+    if let Some(worker) = state.agentic_kb_worker.get() {
+        worker.trigger();
+        Json(ApiResponse::ok("Agentic KB Worker triggered".to_string()))
+    } else {
+        Json(ApiResponse::err(503, "Agentic KB Worker not ready".to_string()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KbAgenticToggleRequest {
+    pub enabled: bool,
+}
+
+/// POST /api/v1/kb/agentic/toggle - 切换并持久化 AI 智能阅读开关
+pub async fn toggle_agentic_kb_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<KbAgenticToggleRequest>,
+) -> Json<ApiResponse<crate::agentic_kb_worker::AgenticKbStatusDto>> {
+    if let Some(worker) = state.agentic_kb_worker.get() {
+        worker.set_enabled(payload.enabled);
+        Json(ApiResponse::ok(worker.get_status()))
+    } else {
+        Json(ApiResponse::err(503, "Agentic KB Worker not ready".to_string()))
+    }
+}

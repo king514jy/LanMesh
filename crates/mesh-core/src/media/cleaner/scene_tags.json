@@ -1,0 +1,8 @@
+[
+  "4k", "2160p", "1080p", "1080i", "720p", "576p", "480p", "360p", "uhd", "fhd", "hd", "sd",
+  "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "vc-1", "vc1", "xvid", "divx",
+  "bluray", "blu-ray", "remux", "web-dl", "webdl", "webrip", "hdtv", "dvdrip", "bdrip", "hdrip", "tvrip", "telesync", "camrip", "cam",
+  "truehd", "atmos", "dts-hd", "dtshd", "dts-x", "dts", "ddp", "ddp5.1", "dd+", "eac3", "ac3", "aac", "flac", "mp3", "5.1", "7.1", "2.0", "10bit", "8bit",
+  "hdr", "hdr10", "hdr10+", "dv", "dovi", "dolby", "vision", "imax", "remastered", "extended", "unrated", "criterion", "cut", "directors",
+  "mkv", "mp4", "avi", "wmv", "flv", "rmvb", "mov", "ts", "iso"
+]

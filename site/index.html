@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LanMesh（蓝脉）— 本地优先的局域网极速协同与 AI 工作台</title>
+  <meta name="description" content="LanMesh（蓝脉）是一款基于 Rust + Tauri 2.0 构建的本地优先桌面工作台，支持局域网零配置满速互传、本地隐私 AI 知识库、智能媒体库与闲时算力协同。" />
+  <style>
+    :root {
+      --bg: #f7faf8;
+      --surface: #ffffff;
+      --surface-soft: #eef5f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #dce7e0;
+      --primary: #10b981;
+      --primary-dark: #059669;
+      --primary-soft: rgba(16, 185, 129, 0.12);
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+      --radius: 16px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b110e;
+        --surface: #121c17;
+        --surface-soft: #17251e;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #22342b;
+        --primary: #34d399;
+        --primary-dark: #10b981;
+        --primary-soft: rgba(52, 211, 153, 0.14);
+        --shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at 18% 0%, var(--primary-soft), transparent 42%), var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+    header {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 64px; gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
+    .brand-badge {
+      width: 32px; height: 32px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--primary), var(--primary-dark));
+      display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 15px;
+    }
+    .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; color: var(--muted); }
+    .nav-links a:hover { color: var(--primary); }
+    .lang-btn {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      padding: 6px 12px; border-radius: 999px; font-size: 13px; cursor: pointer;
+    }
+    .lang-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+    .hero { padding: 72px 0 48px; text-align: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      background: var(--primary-soft); color: var(--primary-dark);
+      font-size: 13px; font-weight: 600; margin-bottom: 20px;
+    }
+    @media (prefers-color-scheme: dark) { .pill { color: var(--primary); } }
+    h1 {
+      font-size: clamp(32px, 5vw, 52px); line-height: 1.18;
+      margin: 0 auto 18px; max-width: 820px; letter-spacing: -0.02em;
+    }
+    .subtitle {
+      font-size: 18px; color: var(--muted); max-width: 680px; margin: 0 auto 34px;
+    }
+    .cta-group { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-bottom: 18px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 13px 24px; border-radius: 12px; font-weight: 600; font-size: 15px;
+      transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--primary), var(--primary-dark));
+      color: #fff; box-shadow: 0 10px 24px rgba(16, 185, 129, 0.28);
+    }
+    .btn-secondary {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    }
+    .btn-secondary:hover { border-color: var(--primary); }
+    .release-meta { font-size: 13px; color: var(--muted); }
+    .release-meta a { color: var(--primary); text-decoration: underline; }
+
+    section { padding: 48px 0; }
+    .section-title { font-size: 28px; margin: 0 0 10px; text-align: center; }
+    .section-desc { text-align: center; color: var(--muted); margin: 0 auto 36px; max-width: 620px; }
+
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 20px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 24px; box-shadow: var(--shadow);
+    }
+    .card-icon {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: var(--primary-soft); color: var(--primary);
+      display: grid; place-items: center; font-size: 20px; margin-bottom: 14px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 18px; }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+    .edition-card ul { padding-left: 18px; margin: 12px 0 0; color: var(--muted); font-size: 14px; }
+    .edition-card li { margin-bottom: 6px; }
+    .tag {
+      display: inline-block; font-size: 12px; font-weight: 600;
+      padding: 2px 10px; border-radius: 999px;
+      background: var(--primary-soft); color: var(--primary); margin-left: 8px;
+    }
+
+    pre {
+      background: var(--surface-soft); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px 20px; overflow-x: auto; font-size: 13px;
+      line-height: 1.6; margin: 0;
+    }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 32px 0 48px;
+      text-align: center; font-size: 13px; color: var(--muted);
+    }
+    footer a { color: var(--primary); }
+    @media (max-width: 640px) {
+      .nav-links .hide-mobile { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-badge">L</span>
+        <span>LanMesh <span data-i18n="brandSub">蓝脉</span></span>
+      </a>
+      <nav class="nav-links">
+        <a class="hide-mobile" href="#features" data-i18n="navFeatures">核心特性</a>
+        <a class="hide-mobile" href="#editions" data-i18n="navEditions">版本选择</a>
+        <a class="hide-mobile" href="#quickstart" data-i18n="navBuild">源码构建</a>
+        <a id="nav-github" href="https://github.com" target="_blank" rel="noopener">GitHub</a>
+        <button class="lang-btn" id="lang-toggle" type="button">EN / 中文</button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero container">
+      <div class="pill" data-i18n="heroPill">GPL-3.0 开源 · Rust + Tauri 2.0 · Local-First</div>
+      <h1 data-i18n="heroTitle">把你的多台电脑，变成一个私密极速的局域网工作台</h1>
+      <p class="subtitle" data-i18n="heroSub">
+        无需购买 NAS，无需上传公有云。局域网自动发现满速互传、本地隐私 AI 知识库秒搜、智能照片与影音库、闲时算力协同，数据 100% 留在你自己的设备里。
+      </p>
+      <div class="cta-group">
+        <a id="btn-win" class="btn btn-primary" href="#editions" target="_blank" rel="noopener">
+          <span>⬇</span> <span data-i18n="dlWin">下载 Windows 版</span>
+        </a>
+        <a id="btn-mac" class="btn btn-secondary" href="#editions" target="_blank" rel="noopener">
+          <span></span> <span data-i18n="dlMac">下载 macOS 版 (Apple Silicon)</span>
+        </a>
+        <a id="btn-releases" class="btn btn-secondary" href="#editions" target="_blank" rel="noopener" data-i18n="allReleases">
+          全部发行版
+        </a>
+      </div>
+      <div class="release-meta" id="release-meta" data-i18n="releaseLoading">
+        正在获取 GitHub 最新版本信息…
+      </div>
+    </section>
+
+    <section id="features" class="container">
+      <h2 class="section-title" data-i18n="featTitle">为什么选择 LanMesh</h2>
+      <p class="section-desc" data-i18n="featDesc">从底层 Rust 守护进程到前端纯 UI 主题外壳彻底解耦，兼顾极致性能、局域网隐私与可扩展生态。</p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-icon">⚡</div>
+          <h3 data-i18n="f1Title">零配置局域网满速互传</h3>
+          <p data-i18n="f1Desc">同一局域网自动发现设备（mDNS），Windows / macOS 对等直连，拖拽传文件、实时同步剪贴板、目录直读与在线预览。</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🧠</div>
+          <h3 data-i18n="f2Title">本地隐私 AI 知识库</h3>
+          <p data-i18n="f2Desc">内置 SQLite FTS5 全文检索与跨设备联邦搜索，支持接入本地或云端大模型做文档智能总结，敏感资料不出内网。</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🖼️</div>
+          <h3 data-i18n="f3Title">智能相册与影音中心</h3>
+          <p data-i18n="f3Desc">照片瀑布流与地图视图、电影海报墙、无损音乐播放；内置轻量本地 OCR 搜图，并支持按需开启离线人脸识别。</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🚀</div>
+          <h3 data-i18n="f4Title">闲时局域网算力协同</h3>
+          <p data-i18n="f4Desc">轻薄本可借用主力台式机算力跑批处理任务；内置智能空闲保护，主机正在使用时自动让路，零打扰。</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🧩</div>
+          <h3 data-i18n="f5Title">插件与可插拔主题生态</h3>
+          <p data-i18n="f5Desc">开源内置桌面截图/录屏插件与清新默认皮肤；支持独立原生插件（.lmp）与主题扩展包按需加载。</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🪶</div>
+          <h3 data-i18n="f6Title">轻量化按需辅助工具</h3>
+          <p data-i18n="f6Desc">主程序保持轻巧，可在「设置 → 辅助工具」中按需下载高清专业播放器（mpv）、全能视频解码扩展与人脸识别组件。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="editions" class="container">
+      <h2 class="section-title" data-i18n="edTitle">选择适合你的版本</h2>
+      <p class="section-desc" data-i18n="edDesc">同一套代码构建，按使用场景提供精简版与全量离线版。</p>
+      <div class="grid-2">
+        <div class="card edition-card">
+          <h3>Lite 精简版 <span class="tag" data-i18n="recommended">推荐</span></h3>
+          <p data-i18n="liteDesc">体积轻巧、下载快速，适合绝大多数在线环境用户。</p>
+          <ul>
+            <li data-i18n="lite1">完整桌面客户端 + Rust 核心守护进程</li>
+            <li data-i18n="lite2">内置轻量 OCR 文字识别与常用视频预览</li>
+            <li data-i18n="lite3">内置开源桌面截图与录屏插件</li>
+            <li data-i18n="lite4">专业播放器 / 人脸模型可在「设置 → 辅助工具」按需下载</li>
+          </ul>
+        </div>
+        <div class="card edition-card">
+          <h3>Full 全量离线版</h3>
+          <p data-i18n="fullDesc">适合内网隔离或希望安装后一步到位的环境。</p>
+          <ul>
+            <li data-i18n="full1">包含 Lite 精简版的全部功能</li>
+            <li data-i18n="full2">额外内置 mpv 高清专业播放器</li>
+            <li data-i18n="full3">额外内置离线人脸识别 ONNX 模型包</li>
+            <li data-i18n="full4">安装即全功能离线可用，无需二次下载</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="container">
+      <h2 class="section-title" data-i18n="qsTitle">从源码构建</h2>
+      <p class="section-desc" data-i18n="qsDesc">欢迎贡献代码或基于 GPL-3.0 进行二次开发。</p>
+      <div class="card">
+        <pre><code># 1. 下载轻量 OCR 模型（约 15.5 MB）
+python download_ocr_models.py
+
+# 2. 启动 Rust 核心守护进程
+cargo run -p mesh-daemon
+
+# 3. 启动 Tauri 桌面客户端（新终端）
+cd apps/tauri && pnpm install && pnpm tauri dev</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <p>
+        <span data-i18n="footerLicense">LanMesh 核心开源仓库采用 GPL-3.0 协议发布 · 独立商业插件、商业皮肤与商标保留各自版权。</span><br />
+        <a id="footer-repo" href="https://github.com" target="_blank" rel="noopener">GitHub Repository</a> ·
+        <a id="footer-releases" href="https://github.com" target="_blank" rel="noopener">Releases</a>
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    // 若通过自定义域名部署（如 lanmesh.quantumcatt.com），请将此处改为你的 "用户名/仓库名"
+    const FALLBACK_GITHUB_REPO = "hamburger110/lan-mesh";
+
+    function detectGithubRepo() {
+      const host = window.location.hostname;
+      if (host.endsWith(".github.io")) {
+        const owner = host.replace(".github.io", "");
+        const seg = window.location.pathname.split("/").filter(Boolean)[0];
+        if (owner && seg) return `${owner}/${seg}`;
+      }
+      return FALLBACK_GITHUB_REPO;
+    }
+
+    const repo = detectGithubRepo();
+    const repoUrl = `https://github.com/${repo}`;
+    const releasesUrl = `${repoUrl}/releases`;
+    document.getElementById("nav-github").href = repoUrl;
+    document.getElementById("footer-repo").href = repoUrl;
+    document.getElementById("footer-releases").href = releasesUrl;
+    document.getElementById("btn-releases").href = releasesUrl;
+    document.getElementById("btn-win").href = releasesUrl;
+    document.getElementById("btn-mac").href = releasesUrl;
+
+    const i18n = {
+      zh: {
+        brandSub: "蓝脉",
+        navFeatures: "核心特性",
+        navEditions: "版本选择",
+        navBuild: "源码构建",
+        heroPill: "GPL-3.0 开源 · Rust + Tauri 2.0 · Local-First",
+        heroTitle: "把你的多台电脑，变成一个私密极速的局域网工作台",
+        heroSub: "无需购买 NAS，无需上传公有云。局域网自动发现满速互传、本地隐私 AI 知识库秒搜、智能照片与影音库、闲时算力协同，数据 100% 留在你自己的设备里。",
+        dlWin: "下载 Windows 版",
+        dlMac: "下载 macOS 版 (Apple Silicon)",
+        allReleases: "全部发行版",
+        releaseLoading: "正在获取 GitHub 最新版本信息…",
+        featTitle: "为什么选择 LanMesh",
+        featDesc: "从底层 Rust 守护进程到前端纯 UI 主题外壳彻底解耦，兼顾极致性能、局域网隐私与可扩展生态。",
+        f1Title: "零配置局域网满速互传",
+        f1Desc: "同一局域网自动发现设备（mDNS），Windows / macOS 对等直连，拖拽传文件、实时同步剪贴板、目录直读与在线预览。",
+        f2Title: "本地隐私 AI 知识库",
+        f2Desc: "内置 SQLite FTS5 全文检索与跨设备联邦搜索，支持接入本地或云端大模型做文档智能总结，敏感资料不出内网。",
+        f3Title: "智能相册与影音中心",
+        f3Desc: "照片瀑布流与地图视图、电影海报墙、无损音乐播放；内置轻量本地 OCR 搜图，并支持按需开启离线人脸识别。",
+        f4Title: "闲时局域网算力协同",
+        f4Desc: "轻薄本可借用主力台式机算力跑批处理任务；内置智能空闲保护，主机正在使用时自动让路，零打扰。",
+        f5Title: "插件与可插拔主题生态",
+        f5Desc: "开源内置桌面截图/录屏插件与清新默认皮肤；支持独立原生插件（.lmp）与主题扩展包按需加载。",
+        f6Title: "轻量化按需辅助工具",
+        f6Desc: "主程序保持轻巧，可在「设置 → 辅助工具」中按需下载高清专业播放器（mpv）、全能视频解码扩展与人脸识别组件。",
+        edTitle: "选择适合你的版本",
+        edDesc: "同一套代码构建，按使用场景提供精简版与全量离线版。",
+        recommended: "推荐",
+        liteDesc: "体积轻巧、下载快速，适合绝大多数在线环境用户。",
+        lite1: "完整桌面客户端 + Rust 核心守护进程",
+        lite2: "内置轻量 OCR 文字识别与常用视频预览",
+        lite3: "内置开源桌面截图与录屏插件",
+        lite4: "专业播放器 / 人脸模型可在「设置 → 辅助工具」按需下载",
+        fullDesc: "适合内网隔离或希望安装后一步到位的环境。",
+        full1: "包含 Lite 精简版的全部功能",
+        full2: "额外内置 mpv 高清专业播放器",
+        full3: "额外内置离线人脸识别 ONNX 模型包",
+        full4: "安装即全功能离线可用，无需二次下载",
+        qsTitle: "从源码构建",
+        qsDesc: "欢迎贡献代码或基于 GPL-3.0 进行二次开发。",
+        footerLicense: "LanMesh 核心开源仓库采用 GPL-3.0 协议发布 · 独立商业插件、商业皮肤与商标保留各自版权。"
+      },
+      en: {
+        brandSub: "LanMesh",
+        navFeatures: "Features",
+        navEditions: "Editions",
+        navBuild: "Build",
+        heroPill: "GPL-3.0 Open Source · Rust + Tauri 2.0 · Local-First",
+        heroTitle: "Turn Your Devices Into a Private, Blazing-Fast LAN Workspace",
+        heroSub: "No NAS or public cloud required. Zero-config LAN discovery & transfer, private local AI knowledge base, smart photo & media library, and idle compute sharing — 100% on your own hardware.",
+        dlWin: "Download for Windows",
+        dlMac: "Download for macOS (Apple Silicon)",
+        allReleases: "All Releases",
+        releaseLoading: "Checking latest GitHub release…",
+        featTitle: "Why LanMesh",
+        featDesc: "Cleanly decoupled Rust core daemon and pluggable Vue UI themes, built for speed, privacy, and extensibility.",
+        f1Title: "Zero-Config LAN Transfer",
+        f1Desc: "Automatic mDNS peer discovery across Windows & macOS, fast drag-and-drop transfer, clipboard sync, and instant preview.",
+        f2Title: "Private Local AI Knowledge Base",
+        f2Desc: "Built-in SQLite FTS5 full-text & federated cross-device search with local or cloud LLM summarization — private data stays local.",
+        f3Title: "Smart Photo & Media Hub",
+        f3Desc: "Masonry & map photo gallery, movie poster wall, lossless music player, built-in local OCR search, and on-demand face recognition.",
+        f4Title: "Idle LAN Compute Mesh",
+        f4Desc: "Offload heavy tasks from laptops to your idle desktop workstation with automatic foreground activity yield.",
+        f5Title: "Plugin & Theme Ecosystem",
+        f5Desc: "Open-source screenshot plugin and clean default theme included; extensible via native .lmp plugins and custom themes.",
+        f6Title: "Lightweight On-Demand Tools",
+        f6Desc: "Keep the base installer slim and download mpv player, full ffmpeg codecs, or face models anytime in Settings → Auxiliary Tools.",
+        edTitle: "Choose Your Edition",
+        edDesc: "Built from the same codebase in two packaging flavors.",
+        recommended: "Recommended",
+        liteDesc: "Compact installer for most users with internet access.",
+        lite1: "Full desktop client + Rust core daemon",
+        lite2: "Built-in lightweight OCR & standard video preview",
+        lite3: "Built-in open-source screenshot & recorder plugin",
+        lite4: "Download mpv / face models on demand in Settings",
+        fullDesc: "Best for offline networks or all-in-one installation.",
+        full1: "Everything included in Lite",
+        full2: "Bundled mpv high-spec media player",
+        full3: "Bundled offline face recognition ONNX models",
+        full4: "Ready for full offline use right after install",
+        qsTitle: "Build from Source",
+        qsDesc: "Contributions and GPL-3.0 forks are welcome.",
+        footerLicense: "LanMesh core is open-sourced under GPL-3.0 · Proprietary plugins, premium themes, and trademarks remain reserved."
+      }
+    };
+
+    let currentLang = "zh";
+    function applyLang(lang) {
+      currentLang = lang;
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (i18n[lang][key]) el.textContent = i18n[lang][key];
+      });
+    }
+    document.getElementById("lang-toggle").addEventListener("click", () => {
+      applyLang(currentLang === "zh" ? "en" : "zh");
+    });
+
+    fetch(`https://api.github.com/repos/${repo}/releases/latest`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((rel) => {
+        const assets = rel.assets || [];
+        const winAsset = assets.find((a) => a.name.endsWith(".exe"));
+        const macAsset = assets.find((a) => a.name.endsWith(".dmg"));
+        if (winAsset) document.getElementById("btn-win").href = winAsset.browser_download_url;
+        if (macAsset) document.getElementById("btn-mac").href = macAsset.browser_download_url;
+        const meta = document.getElementById("release-meta");
+        meta.innerHTML = `${rel.tag_name} · <a href="${rel.html_url}" target="_blank" rel="noopener">Release Notes</a>`;
+      })
+      .catch(() => {
+        const meta = document.getElementById("release-meta");
+        meta.innerHTML = `<a href="${releasesUrl}" target="_blank" rel="noopener">${releasesUrl}</a>`;
+      });
+  </script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+[workspace]
+members = [
+    "crates/mesh-protocol",
+    "crates/mesh-core",
+    "crates/mesh-compute",
+    "crates/mesh-daemon",
+    "crates/mesh-screenshot",
+    "crates/mesh-ocr",
+    "apps/tauri/src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.1"
+edition = "2021"
+authors = ["LanMesh Contributors"]
+license = "GPL-3.0-only"
+description = "LAN Distributed Mesh & Edge Computing Fabric: P2P tools, federated knowledge base, and distributed compute"
+
+[workspace.dependencies]
+# Workspace crates
+mesh-protocol = { path = "crates/mesh-protocol" }
+mesh-core = { path = "crates/mesh-core" }
+mesh-compute = { path = "crates/mesh-compute" }
+mesh-screenshot = { path = "crates/mesh-screenshot" }
+mesh-ocr = { path = "crates/mesh-ocr" }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# Async & Networking
+tokio = { version = "1.40", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
+futures-util = "0.3"
+async-trait = "0.1"
+bytes = "1"
+axum = { version = "0.7", features = ["ws", "multipart", "macros"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+url = "2.5"
+mdns-sd = "0.21"
+local-ip-address = "0.6"
+
+# Database & SQLite
+rusqlite = { version = "0.32", features = ["bundled-full"] }
+
+# System, File & Device Interop
+quick-xml = "0.42"
+notify = "6.1"
+arboard = "3"
+rust-embed = { version = "8.5", features = ["include-exclude"] }
+walkdir = "2.5"
+tar = "0.4"
+zstd = "0.13"
+
+# Cryptography & Utilities
+uuid = { version = "1.10", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+psd = "0.3.5"
+sha2 = "0.10"
+hex = "0.4"
+
+# CLI & Logging
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1.0"
+thiserror = "1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+mime_guess = "2.0"
+lofty = "0.21"
+anydoc = "0.2.4"
+encoding_rs = "0.8"
+lopdf = "0.35"
+jieba-rs = "0.11"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+strip = true
+lto = "thin"
+
+
+

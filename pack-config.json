@@ -1,0 +1,26 @@
+{
+  "$comment": "LanMesh 打包与分发配置文件：可在打包前修改人脸模型与自动更新下载地址",
+  "face_models": {
+    "download_url": "https://modelscope.cn/models/hamburger110/lanmesh-face-models/resolve/master/face-models.zip",
+    "version": "1.0.0",
+    "description": "本地人脸识别与检索组件 (包含 det_10g 与 w600k_r50, 约 190MB)"
+  },
+  "updater": {
+    "endpoint": "https://assets.quantumcatt.com/releases/latest.json",
+    "pubkey": ""
+  },
+  "tools": {
+    "mpv": {
+      "download_url": "",
+      "mirror_urls": [],
+      "version": "1.0.0",
+      "size_hint": "约 126 MB"
+    },
+    "ffmpeg_full": {
+      "download_url": "",
+      "mirror_urls": [],
+      "version": "1.0.0",
+      "size_hint": "约 100 MB"
+    }
+  }
+}

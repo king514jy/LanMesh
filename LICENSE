@@ -1,0 +1,45 @@
+                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+The full text of the GNU General Public License Version 3 can be found at:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+(Note: When initializing your public repository on GitHub or Gitee, you may
+select "GNU General Public License v3.0" to auto-populate the complete
+canonical license text in this file.)
+
+================================================================================
+Additional Notice: Trademark & Independent Commercial Extensions
+================================================================================
+
+Copyright (C) 2026 LanMesh. All rights reserved where applicable.
+
+1. Open-Source Core (GPL-3.0-only)
+   The source code contained in this open-source repository — including the
+   Rust core daemon (`mesh-protocol`, `mesh-core`, `mesh-compute`, `mesh-ocr`,
+   `mesh-daemon`), the Tauri desktop shell (`apps/tauri`), the open-source
+   default theme (`default_nature_green`), and the open-source screenshot
+   plugin (`mesh-screenshot`) — is licensed under the GNU General Public License
+   Version 3 (GPL-3.0-only). Any derivative work distributed publicly must also
+   be licensed under GPL-3.0-only with corresponding source code provided.
+
+2. Independent Closed-Source Extensions & Services (Not Covered by GPL-3.0)
+   Official commercial plugins (distributed as standalone `.lmp` binaries
+   communicating strictly over standard HTTP/REST, WebSocket, or isolated
+   process boundaries), official premium themes/skins, WorkBuddy platform
+   skills, and cloud membership/marketplace services are independent
+   proprietary works and are NOT licensed under GPL-3.0.
+
+3. Trademark Notice
+   The names "LanMesh", "蓝脉", and the associated logos/icons are trademarks
+   of the copyright holder. Open-source forks or redistributions must not use
+   the official trademarks to imply endorsement without prior written consent.
+
+4. Commercial Dual-Licensing
+   If you require a commercial license to integrate or redistribute LanMesh
+   core components in proprietary products without GPL-3.0 obligations, please
+   contact the copyright holder for commercial licensing.

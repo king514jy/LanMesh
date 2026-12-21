@@ -1,0 +1,376 @@
+@charset "UTF-8";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* LanMesh 全局设计系统字号规范变量（Design System Typography Tokens） */
+  --font-size-xs: 14px;      /* 辅助说明、状态角标、元数据、微提示（全局物理底线，严禁低于 14px） */
+  --font-size-sm: 14px;      /* 次级正文、列表副标题、属性键值、表单提示 */
+  --font-size-base: 15px;    /* 核心正文、常规按钮文字、输入框正文、标准卡片内容 */
+  --font-size-md: 16px;      /* 卡片标题、二级模块标题、区块标题 */
+  --font-size-lg: 18px;      /* 一级模块标题、导航栏标题、弹窗顶栏 */
+  --font-size-xl: 20px;      /* 大标题、关键统计数值 */
+  --font-size-2xl: 24px;     /* 巨幕主标题、展示型大字 */
+
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html {
+  font-size: 16px;
+}
+
+html, body, #app {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: var(--font-size-sm, 14px);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 标题使用稳健温和的中等粗细 500，杜绝纯黑死块 */
+b, strong, h1, h2, h3, h4, h5, h6 {
+  font-weight: 500;
+}
+
+/* 表单与弹层统一步调强制继承微软雅黑 */
+.p-component, .p-drawer, .p-dialog, .p-popover, .p-tooltip,
+button, input, select, textarea {
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+}
+
+/* 坚决保护 PrimeIcons 字体图标及其 ::before 伪元素，杜绝方块乱码 */
+.pi, [class*="pi-"], [class*="pi-"]::before, [class*="pi-"]::after, .p-button-icon, .p-menuitem-icon {
+  font-family: primeicons !important;
+  font-style: normal !important;
+  font-weight: normal !important;
+  speak: none;
+  display: inline-block;
+}
+
+/* 防止 PrimeVue Button 默认内边距挤压固定宽高图标按钮，并保护按钮内 SVG 图标不被压缩 */
+.p-button svg {
+  flex-shrink: 0;
+}
+
+.p-button.p-0,
+.p-button.\!p-0 {
+  padding: 0 !important;
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+/* ==========================================================================
+   PrimeVue ScrollPanel 精致滚动条规范：悬浮平滑显现，离开优雅淡出
+   ========================================================================== */
+.p-scrollpanel {
+  position: relative;
+  overflow: hidden;
+}
+
+.p-scrollpanel .p-scrollpanel-bar {
+  opacity: 0;
+  transition: opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.2s ease;
+  background: rgba(148, 163, 184, 0.45) !important;
+  border-radius: 9999px !important;
+  z-index: 20;
+}
+
+.dark .p-scrollpanel .p-scrollpanel-bar {
+  background: rgba(148, 163, 184, 0.3) !important;
+}
+
+/* 鼠标悬停在 ScrollPanel 容器内，或者正在拖动滚动条时显示 */
+.p-scrollpanel:hover .p-scrollpanel-bar,
+.p-scrollpanel .p-scrollpanel-bar:hover,
+.p-scrollpanel .p-scrollpanel-bar:active,
+.p-scrollpanel .p-scrollpanel-bar[data-p-active="true"] {
+  opacity: 1 !important;
+}
+
+.p-scrollpanel .p-scrollpanel-bar:hover {
+  background: rgba(100, 116, 139, 0.75) !important;
+}
+
+.dark .p-scrollpanel .p-scrollpanel-bar:hover {
+  background: rgba(203, 213, 225, 0.55) !important;
+}
+
+/* 侧边栏专用细条滚动条微调 */
+.sidebar-scrollpanel .p-scrollpanel-bar-y {
+  width: 5px !important;
+}
+
+.sidebar-scrollpanel .p-scrollpanel-content {
+  overflow-x: hidden !important;
+}
+
+/* Tooltip 视觉与字号增强（舒适易读，自动撑开，最大宽度加宽） */
+.p-tooltip {
+  max-width: 560px !important;
+  width: max-content !important;
+}
+
+.p-tooltip .p-tooltip-text {
+  max-width: 560px !important;
+  white-space: normal !important;
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+  padding: 6px 12px !important;
+  border-radius: 8px !important;
+  font-family: inherit !important;
+}
+
+/* 全局原生表单复选框与单选框，强制绑定主题色 */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--theme-primary, #5E9142) !important;
+}
+
+/* 极简快传模态弹窗：消除 PrimeVue Dialog 外层嵌套大白边，内外部件浑然一体 */
+.quick-transfer-modal.p-dialog {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  border-radius: 1rem !important;
+  overflow: visible !important;
+}
+
+.quick-transfer-modal .p-dialog-header {
+  display: none !important;
+}
+
+.quick-transfer-modal .p-dialog-content {
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 1rem !important;
+  overflow: visible !important;
+}
+
+/* 全局 PrimeVue 输入组件圆角（统一升级为 12px）与半透明磨砂质感底板，消除生硬的纯白底板 */
+.p-inputtext,
+.p-textarea,
+.p-select,
+.p-multiselect,
+.p-inputnumber-input {
+  border-radius: 12px !important;
+  background: rgba(255, 255, 255, 0.65) !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  border: 1px solid rgba(203, 213, 225, 0.75) !important;
+  font-size: 14px !important;
+  transition: all 0.2s ease !important;
+}
+
+:is(.dark) .p-inputtext,
+:is(.dark) .p-textarea,
+:is(.dark) .p-select,
+:is(.dark) .p-multiselect,
+:is(.dark) .p-inputnumber-input {
+  background: rgba(30, 41, 59, 0.6) !important;
+  border-color: rgba(71, 85, 105, 0.75) !important;
+  color: #f1f5f9 !important;
+}
+
+.p-inputtext:enabled:hover,
+.p-textarea:enabled:hover,
+.p-select:enabled:hover {
+  background: rgba(255, 255, 255, 0.8) !important;
+  border-color: rgba(148, 163, 184, 0.9) !important;
+}
+
+:is(.dark) .p-inputtext:enabled:hover,
+:is(.dark) .p-textarea:enabled:hover,
+:is(.dark) .p-select:enabled:hover {
+  background: rgba(30, 41, 59, 0.75) !important;
+  border-color: rgba(100, 116, 139, 0.9) !important;
+}
+
+.p-inputtext:enabled:focus,
+.p-textarea:enabled:focus,
+.p-select:enabled:focus {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border-color: var(--theme-primary, #5E9142) !important;
+  box-shadow: 0 0 0 3px var(--theme-primary-20, rgba(94, 145, 66, 0.2)) !important;
+}
+
+:is(.dark) .p-inputtext:enabled:focus,
+:is(.dark) .p-textarea:enabled:focus,
+:is(.dark) .p-select:enabled:focus {
+  background: rgba(30, 41, 59, 0.92) !important;
+  box-shadow: 0 0 0 3px var(--theme-primary-30, rgba(94, 145, 66, 0.3)) !important;
+}
+
+/* 全局按钮圆角升级为 12px 柔和圆润 */
+.p-button {
+  border-radius: 12px !important;
+  font-size: 14px !important;
+}
+
+/* ==========================================================================
+   全局排版字号规范底线防御体系（Single Source of Truth Typography Defense）
+   无论主界面、侧边栏设备树、文件浏览卡片、标题栏、抑或抽屉与模态框，
+   统一严格落实全局设计变量约束，坚决消灭散落的微小不可读硬编码像素字号。
+   ========================================================================== */
+
+/* 1. 拦截所有历史遗留的微小硬编码像素类，统一强制提升至设计规范物理底线 14px */
+.text-\[8px\],
+.text-\[9px\],
+.text-\[10px\],
+.text-\[11px\],
+.text-\[12px\],
+.text-\[13px\],
+.\!text-\[8px\],
+.\!text-\[9px\],
+.\!text-\[10px\],
+.\!text-\[11px\],
+.\!text-\[12px\],
+.\!text-\[13px\] {
+  font-size: var(--font-size-xs, 14px) !important;
+  line-height: 1.45 !important;
+}
+
+/* 2. 基础表单组件与通用原子组件字号基准 */
+button, input, select, textarea, .p-component {
+  font-size: var(--font-size-sm, 14px);
+}
+
+/* 3. 全局 Tag 徽标字号、柔润大圆角胶囊与舒适内边距 */
+.p-tag {
+  font-size: var(--font-size-xs, 14px) !important;
+  border-radius: 9999px !important;
+  padding: 2px 10px !important;
+  font-weight: 500 !important;
+  line-height: 1.4 !important;
+}
+
+/* 4. 键盘按键与快捷键徽章（柔润大圆角与微质感） */
+kbd {
+  font-size: var(--font-size-xs, 14px) !important;
+  border-radius: 8px !important;
+}
+
+/* 5. PrimeVue SelectButton 胶囊项与选项卡字号对齐 */
+.p-selectbutton {
+  border-radius: 14px !important;
+  overflow: hidden !important;
+}
+
+.p-selectbutton .p-button {
+  font-size: var(--font-size-xs, 14px) !important;
+  border-radius: 10px !important;
+}
+
+/* 6. PrimeVue Accordion 手风琴组件柔润圆角与玻璃通透质感 */
+.p-accordionpanel {
+  border: 1px solid rgba(0, 0, 0, 0.06) !important;
+  border-radius: 16px !important;
+  overflow: hidden !important;
+  background: rgba(255, 255, 255, 0.55) !important;
+  backdrop-filter: blur(12px) !important;
+  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.02) !important;
+  margin-bottom: 12px !important;
+  transition: all 0.2s ease !important;
+}
+
+:is(.dark) .p-accordionpanel {
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  background: rgba(15, 23, 42, 0.45) !important;
+  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.2) !important;
+}
+
+.p-accordionheader {
+  background: transparent !important;
+  border: none !important;
+  padding: 14px 18px !important;
+  border-radius: 16px !important;
+  color: inherit !important;
+  transition: background-color 0.2s ease !important;
+}
+
+.p-accordionheader:hover {
+  background: rgba(255, 255, 255, 0.4) !important;
+}
+
+:is(.dark) .p-accordionheader:hover {
+  background: rgba(255, 255, 255, 0.05) !important;
+}
+
+.p-accordioncontent-content {
+  background: transparent !important;
+  border-top: 1px solid rgba(0, 0, 0, 0.04) !important;
+  padding: 16px 20px 20px 20px !important;
+}
+
+:is(.dark) .p-accordioncontent-content {
+  border-top-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+/* 7. PrimeVue Divider 内容圆角保护（避免硬边矩形白块） */
+.p-divider .p-divider-content {
+  border-radius: 9999px !important;
+  padding: 2px 10px !important;
+}
+
+/* 8. PrimeVue ToggleSwitch 开关标准保护：防止在 flex 布局中被子元素挤压变形，保证手柄与胶囊槽位比例完整，手柄圆润居中不溢出切角 */
+.p-toggleswitch {
+  width: 2.75rem !important;
+  min-width: 2.75rem !important;
+  height: 1.5rem !important;
+  flex-shrink: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  position: relative !important;
+  overflow: visible !important;
+}
+
+.p-toggleswitch .p-toggleswitch-slider {
+  box-sizing: border-box !important;
+  border-radius: 9999px !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+
+.p-toggleswitch .p-toggleswitch-handle {
+  width: 1.125rem !important;
+  height: 1.125rem !important;
+  border-radius: 9999px !important;
+  position: absolute !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  margin: 0 !important;
+  left: 0.1875rem !important;
+  transition: left 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+
+.p-toggleswitch.p-toggleswitch-checked .p-toggleswitch-handle {
+  left: calc(100% - 1.125rem - 0.1875rem) !important;
+}

@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  lan-mesh-daemon:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: lan-mesh-daemon:latest
+    container_name: lan-mesh-daemon
+    restart: unless-stopped
+    # Use host network mode for proper mDNS discovery across the LAN
+    network_mode: host
+    environment:
+      - RUST_LOG=info,mesh_daemon=debug
+    volumes:
+      - ./data:/data
+      - /volume1/shared:/shares/shared:ro # Change to your NAS shared folders
+    command:
+      - "--data-dir"
+      - "/data"
+      - "--port"
+      - "16850"
+      - "--host"
+      - "0.0.0.0"
+      - "--share"
+      - "/shares/shared"

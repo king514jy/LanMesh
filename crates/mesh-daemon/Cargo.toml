@@ -1,0 +1,45 @@
+[package]
+name = "mesh-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Headless daemon and API server for LanMesh, deployable to NAS/Docker/PC"
+
+[[bin]]
+name = "lan-mesh-daemon"
+path = "src/main.rs"
+
+[dependencies]
+mesh-protocol.workspace = true
+mesh-core.workspace = true
+mesh-compute.workspace = true
+mesh-screenshot.workspace = true
+mesh-ocr.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+bytes = "1"
+axum.workspace = true
+tower = { workspace = true, features = ["util"] }
+tower-http.workspace = true
+rusqlite.workspace = true
+rust-embed.workspace = true
+clap.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+local-ip-address.workspace = true
+reqwest.workspace = true
+mime_guess.workspace = true
+base64 = "0.22"
+walkdir.workspace = true
+dirs = "7.0.0"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"

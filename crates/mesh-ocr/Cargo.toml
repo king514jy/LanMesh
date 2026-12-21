@@ -1,0 +1,26 @@
+[package]
+name = "mesh-ocr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "High-accuracy offline OCR engine using PaddleOCR models"
+
+[dependencies]
+mesh-protocol = { workspace = true, optional = true }
+
+# Image & Math
+image = { workspace = true }
+ndarray = "0.16"
+imageproc = "0.27"
+geo = "0.33"
+
+# ONNX Engine
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "copy-dylibs", "api-23"] }
+
+# Serialization & Utilities
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

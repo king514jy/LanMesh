@@ -1,0 +1,49 @@
+{
+  "name": "lan-mesh-tauri",
+  "private": true,
+  "version": "0.1.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "copy:viewer-assets": "file-viewer-copy-assets ./public/file-viewer",
+    "build": "pnpm run copy:viewer-assets && vue-tsc --noEmit && vite build",
+    "package": "powershell -ExecutionPolicy Bypass -File ../../scripts/build.ps1",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@file-viewer/preset-standard": "^3.3.3",
+    "@file-viewer/vue3": "^3.3.3",
+    "@primevue/themes": "^4.3.1",
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@tauri-apps/plugin-fs": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.2.0",
+    "@tauri-apps/plugin-shell": "^2.2.0",
+    "axios": "^1.7.9",
+    "file-viewer-copy-assets": "^3.3.3",
+    "leaflet": "^1.9.4",
+    "lucide-vue-next": "^0.475.0",
+    "photoswipe": "^5.4.4",
+    "pinia": "^3.0.1",
+    "primeicons": "^7.0.0",
+    "primevue": "^4.3.1",
+    "qrcode": "^1.5.4",
+    "vant": "^4.10.2",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@tailwindcss/forms": "^0.5.10",
+    "@tauri-apps/cli": "^2.8.0",
+    "@types/leaflet": "^1.9.22",
+    "@types/node": "^22.13.4",
+    "@types/qrcode": "^1.5.6",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.5.2",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vue-tsc": "^2.2.0"
+  }
+}

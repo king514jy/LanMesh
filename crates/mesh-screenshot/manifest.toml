@@ -1,0 +1,56 @@
+[plugin]
+id = "com.lanmesh.screenshot"
+name = "极速屏幕截图标注与录屏"
+version = "1.1.0"
+builtin = true
+author = "LanMesh Official"
+description = "原生 Win32 毫秒级桌面屏幕截图标注、高清录屏与离线 OCR 识别"
+category = "utilities"
+price = 0.0
+license_type = "free"
+
+[entry]
+windows = "lan-mesh-capture.exe"
+
+[triggers]
+keywords = ["screenshot", "jietu", "jt", "snap", "capture", "ocr", "record", "recording", "luping", "截图", "截屏", "录屏", "录像"]
+
+[[triggers.hotkeys]]
+id = "screen_capture"
+name = "屏幕截图标注"
+enabled = true
+default_key = "Ctrl+Alt+A"
+current_key = "Ctrl+Alt+A"
+description = "按下快捷键即刻截取屏幕，支持取色、涂鸦、OCR 与转录屏"
+
+[[triggers.hotkeys]]
+id = "screen_record"
+name = "极速屏幕录制"
+enabled = true
+default_key = "Ctrl+Alt+R"
+current_key = "Ctrl+Alt+R"
+description = "按下快捷键框选区域直接开录，支持声音录入与头尾剪切"
+
+[triggers.action]
+support_selection = true
+support_clipboard = ["image", "video"]
+
+[permissions]
+screen_capture = true
+audio_capture = true
+clipboard_write = true
+lan_mesh = true
+ai_service = true
+
+[i18n."en-US"]
+name = "Instant Screenshot, Annotation & Recording"
+description = "Native Win32 millisecond desktop screenshot annotation, HD recording, and offline OCR"
+category = "Utilities"
+
+[i18n."en-US".hotkeys.screen_capture]
+name = "Screenshot & Annotation"
+description = "Capture screen immediately with color picker, drawing, OCR, and recording"
+
+[i18n."en-US".hotkeys.screen_record]
+name = "Instant Screen Recording"
+description = "Select a region to record immediately with audio capture and clip trimming"

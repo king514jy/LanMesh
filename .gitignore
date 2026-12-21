@@ -1,0 +1,83 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Flutter & Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+*.mode1v3
+*.mode2v3
+*.moved-aside
+*.pbxuser
+*.perspectivev3
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+
+# IDE & Editor
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+*.suo
+*.user
+*.useros
+*.sln.docstates
+
+# OS Generated
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Runtime Data & Logs
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/
+storage/
+temp/
+scratch/
+key.txt
+
+# Generated Viewer Assets & Daemon Static Build Outputs
+apps/tauri/public/file-viewer/
+crates/mesh-daemon/static/*
+!crates/mesh-daemon/static/index.html
+
+# Platform Binaries & Packaging Outputs
+dist_lan_mesh/
+bin/ffmpeg/
+bin/mpv/
+bin/macos/
+
+# Large AI Models (downloaded on demand)
+models/face/
+
+# Local Test Data
+test_dir/
+
+# Private Signing Keys
+*.pfx
+*.p12
+*.key
+build_mac/config.local.sh
+
+# Generated WorkBuddy Skill Archives
+workbuddy-skill/*.zip
+
+# Local Personal Build Scripts
+build_my.bat
