@@ -18,10 +18,10 @@ sudo corepack enable   # 若提示找不到 corepack，改用: sudo npm install 
 ```
 从输出中找到 **`Developer ID Application: 你的名字 (你的10位TeamID)`**。
 
-### 3. 写入个人配置到 `build_mac/config.local.sh`（推荐，不会污染 Git）
-`build_mac/config.sh` 会自动加载同目录下的 `config.local.sh`（已在 `.gitignore` 中忽略，以后 `git pull` 不会冲突）：
+### 3. 写入个人配置到 `build_mac/config_local.sh`（推荐，不会污染 Git）
+`build_mac/config.sh` 会自动加载同目录下的 `config_local.sh`（若不存在会自动生成模板，且已在 `.gitignore` 中忽略，以后 `git pull` 不会冲突）：
 ```bash
-cat << 'EOF' > build_mac/config.local.sh
+cat << 'EOF' > build_mac/config_local.sh
 SIGN_IDENTITY="Developer ID Application: 你的名字 (你的10位TeamID)"
 TEAM_ID="你的10位TeamID"
 APPLE_ID="你的AppleID邮箱"

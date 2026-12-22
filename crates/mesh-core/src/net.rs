@@ -322,6 +322,23 @@ impl NetworkResolver {
         }
     }
 
+    /// Returns true if the IP string is suitable for direct HTTP probing (excludes loopback,
+    /// blacklisted virtual/TUN ranges, and IPv6 link-local `fe80::/10` which lack scope IDs in URLs).
+    pub fn is_routable_http_ip(ip_str: &str) -> bool {
+        let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        if Self::is_blacklisted_ip(&ip) {
+            return false;
+        }
+        if let IpAddr::V6(v6) = ip {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Sorts and filters remote IPs received via mDNS to find the optimal contact IP.
     pub fn prioritize_remote_ips(remote_ips: &[String]) -> Vec<String> {
         let mut parsed: Vec<(IpAddr, i32)> = Vec::new();
@@ -374,6 +391,19 @@ mod tests {
         assert!(!NetworkResolver::is_blacklisted_ip(&"192.168.1.9".parse().unwrap()));
         assert!(!NetworkResolver::is_blacklisted_ip(&"10.0.0.2".parse().unwrap()));
         assert!(!NetworkResolver::is_blacklisted_ip(&"172.20.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_routable_http_ip() {
+        assert!(NetworkResolver::is_routable_http_ip("192.168.1.8"));
+        assert!(NetworkResolver::is_routable_http_ip("10.0.0.5"));
+        assert!(NetworkResolver::is_routable_http_ip("240e:39c:e32:7aa0::1"));
+
+        assert!(!NetworkResolver::is_routable_http_ip("127.0.0.1"));
+        assert!(!NetworkResolver::is_routable_http_ip("198.18.0.1"));
+        assert!(!NetworkResolver::is_routable_http_ip("fe80::1"));
+        assert!(!NetworkResolver::is_routable_http_ip("fe80::91e9:e9b0:c8ff:c98b"));
+        assert!(!NetworkResolver::is_routable_http_ip("not-an-ip"));
     }
 
     #[test]

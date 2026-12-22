@@ -75,6 +75,7 @@ test_dir/
 *.p12
 *.key
 build_mac/config.local.sh
+build_mac/config_local.sh
 
 # Generated WorkBuddy Skill Archives
 workbuddy-skill/*.zip

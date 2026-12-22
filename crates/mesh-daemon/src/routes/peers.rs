@@ -5,9 +5,7 @@ use mesh_protocol::rest::ApiResponse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub async fn list_peers(
-    State(state): State<Arc<DaemonState>>,
-) -> Json<ApiResponse<Vec<NodeInfo>>> {
+pub fn collect_unique_peers(state: &DaemonState) -> Vec<NodeInfo> {
     let (local_id, local_port, local_mac, local_ip, local_candidates) = {
         let cfg = state.config.lock().unwrap();
         let ni = cfg.to_node_info();
@@ -37,8 +35,13 @@ pub async fn list_peers(
         }
     }
 
-    let peers: Vec<NodeInfo> = unique_peers.into_values().collect();
-    Json(ApiResponse::ok(peers))
+    unique_peers.into_values().collect()
+}
+
+pub async fn list_peers(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<ApiResponse<Vec<NodeInfo>>> {
+    Json(ApiResponse::ok(collect_unique_peers(&state)))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -72,12 +75,101 @@ pub async fn set_peer_remark(
 pub struct ConnectPeerRequest {
     pub ip: String,
     pub port: Option<u16>,
+    pub candidate_ips: Option<Vec<String>>,
     pub reciprocal: Option<bool>,
+}
+
+fn format_http_host(ip: &str) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{}]", ip)
+    } else {
+        ip.to_string()
+    }
+}
+
+fn filter_routable_candidates(candidates: &[String]) -> Vec<String> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for c in candidates {
+        let trimmed = c.trim();
+        if trimmed.is_empty() || !mesh_core::NetworkResolver::is_routable_http_ip(trimmed) {
+            continue;
+        }
+        if trimmed.contains(':') {
+            if !v6.contains(&trimmed.to_string()) {
+                v6.push(trimmed.to_string());
+            }
+        } else if !v4.contains(&trimmed.to_string()) {
+            v4.push(trimmed.to_string());
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
+fn purge_stale_peers_at_endpoint(state: &DaemonState, ip: &str, port: u16, active_node_id: &str) {
+    for old in state.peers.get_peers() {
+        if old.node_id != active_node_id && old.port == port && old.ip == ip {
+            state.peers.remove_peer(&old.node_id);
+        }
+    }
+}
+
+/// Sends a dedicated reciprocal announcement to a peer so it immediately discovers this node.
+pub fn send_reciprocal_announce(
+    target_ip: String,
+    target_port: u16,
+    local_ip: String,
+    local_port: u16,
+    local_candidates: Vec<String>,
+) {
+    let filtered_candidates = filter_routable_candidates(&local_candidates);
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(std::time::Duration::from_millis(1200))
+            .timeout(std::time::Duration::from_millis(3000))
+            .build()
+            .unwrap_or_default();
+        let target_host = format_http_host(&target_ip);
+        let target_url = format!("http://{}:{}/api/v1/peers/connect", target_host, target_port);
+        match client
+            .post(&target_url)
+            .json(&serde_json::json!({
+                "ip": local_ip,
+                "port": local_port,
+                "candidate_ips": filtered_candidates,
+                "reciprocal": false
+            }))
+            .send()
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                tracing::warn!(
+                    "[LAN_INTERACTION] Reciprocal announce to {}:{} failed: HTTP {}",
+                    target_ip,
+                    target_port,
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[LAN_INTERACTION] Reciprocal announce to {}:{} failed: {}",
+                    target_ip,
+                    target_port,
+                    e
+                );
+            }
+            Ok(_) => {}
+        }
+    });
 }
 
 /// 手动通过 IP 与端口连接对端节点（解决 AP 隔离 / 跨网段组播丢失问题）
 pub async fn connect_peer(
     State(state): State<Arc<DaemonState>>,
+    axum::extract::ConnectInfo(remote_addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<ConnectPeerRequest>,
 ) -> (axum::http::StatusCode, Json<ApiResponse<NodeInfo>>) {
     let mut raw_target = payload.ip.trim().to_string();
@@ -89,8 +181,19 @@ pub async fn connect_peer(
     }
     let raw_target = raw_target.trim_end_matches('/').to_string();
 
-    let (ip_str, specified_port) = if let Some((ip_part, port_part)) = raw_target.split_once(':') {
-        (ip_part.trim().to_string(), port_part.trim().parse::<u16>().ok())
+    let (ip_str, specified_port) = if raw_target.starts_with('[') {
+        if let Some((bracketed, rest)) = raw_target.split_once(']') {
+            let port = rest.strip_prefix(':').and_then(|p| p.trim().parse::<u16>().ok());
+            (bracketed.trim_start_matches('[').trim().to_string(), port.or(payload.port))
+        } else {
+            (raw_target, payload.port)
+        }
+    } else if raw_target.matches(':').count() == 1 {
+        if let Some((ip_part, port_part)) = raw_target.split_once(':') {
+            (ip_part.trim().to_string(), port_part.trim().parse::<u16>().ok())
+        } else {
+            (raw_target, payload.port)
+        }
     } else {
         (raw_target, payload.port)
     };
@@ -100,6 +203,28 @@ pub async fn connect_peer(
             axum::http::StatusCode::BAD_REQUEST,
             Json(ApiResponse::err(400, "请输入有效的 IP 地址")),
         );
+    }
+
+    let mut target_ips: Vec<String> = Vec::new();
+    if mesh_core::NetworkResolver::is_routable_http_ip(&ip_str) || !ip_str.contains(':') {
+        target_ips.push(ip_str.clone());
+    }
+    let remote_ip = remote_addr.ip();
+    if !remote_ip.is_loopback() {
+        let remote_ip_str = remote_ip.to_string();
+        if mesh_core::NetworkResolver::is_routable_http_ip(&remote_ip_str) && !target_ips.contains(&remote_ip_str) {
+            target_ips.push(remote_ip_str);
+        }
+    }
+    if let Some(ref cands) = payload.candidate_ips {
+        for cand in filter_routable_candidates(cands) {
+            if !target_ips.contains(&cand) {
+                target_ips.push(cand);
+            }
+        }
+    }
+    if target_ips.is_empty() {
+        target_ips.push(ip_str.clone());
     }
 
     let candidate_ports = match specified_port {
@@ -117,63 +242,68 @@ pub async fn connect_peer(
 
     let client = reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(std::time::Duration::from_millis(1200))
         .timeout(std::time::Duration::from_millis(2500))
         .build()
         .unwrap_or_default();
 
-    let (local_id, local_port, local_mac, local_ip) = {
+    let (local_id, local_port, local_mac, local_ip, local_candidates) = {
         let cfg = state.config.lock().unwrap();
         let ni = cfg.to_node_info();
-        (cfg.node_id.clone(), cfg.port, ni.mac_address, ni.ip)
+        (cfg.node_id.clone(), cfg.port, ni.mac_address, ni.ip, ni.candidate_ips)
     };
 
     let mut discovered_node: Option<NodeInfo> = None;
     let mut port_errors: Vec<String> = Vec::new();
 
-    for p in candidate_ports {
-        let url = format!("http://{}:{}/api/v1/node", ip_str, p);
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(api_res) = resp.json::<ApiResponse<NodeInfo>>().await {
-                    if let Some(mut ni) = api_res.data {
-                        // 校验不能添加完全同端口的本机自身
-                        let is_exact_self = ni.node_id == local_id
-                            || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && ni.mac_address == local_mac && ni.port == local_port);
-                        if is_exact_self {
-                            return (
-                                axum::http::StatusCode::BAD_REQUEST,
-                                Json(ApiResponse::err(400, "不能添加本机自身为对端设备")),
-                            );
-                        }
+    'outer: for target_ip in &target_ips {
+        let target_host = format_http_host(target_ip);
+        for &p in &candidate_ports {
+            let url = format!("http://{}:{}/api/v1/node", target_host, p);
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(api_res) = resp.json::<ApiResponse<NodeInfo>>().await {
+                        if let Some(mut ni) = api_res.data {
+                            // 校验不能添加完全同端口的本机自身
+                            let is_exact_self = ni.node_id == local_id
+                                || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && ni.mac_address == local_mac && ni.port == local_port);
+                            if is_exact_self {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    Json(ApiResponse::err(400, "不能添加本机自身为对端设备")),
+                                );
+                            }
 
-                        // 确保 IP 和端口记录正确并更新最后在线时间
-                        ni.ip = ip_str.clone();
-                        ni.port = p;
-                        if !ni.candidate_ips.contains(&ip_str) {
-                            ni.candidate_ips.insert(0, ip_str.clone());
-                        }
-                        ni.last_seen_unix_ms = chrono::Utc::now().timestamp_millis();
+                            // 确保 IP 和端口记录正确并更新最后在线时间
+                            ni.ip = target_ip.clone();
+                            ni.port = p;
+                            ni.candidate_ips.retain(|c| c != target_ip);
+                            ni.candidate_ips.insert(0, target_ip.clone());
+                            ni.last_seen_unix_ms = chrono::Utc::now().timestamp_millis();
 
-                        state.peers.upsert_peer(ni.clone());
-                        let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(ni.clone()));
-                        discovered_node = Some(ni);
-                        break;
+                            purge_stale_peers_at_endpoint(&state, target_ip, p, &ni.node_id);
+                            state.peers.upsert_peer(ni.clone());
+                            let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(ni.clone()));
+                            discovered_node = Some(ni);
+                            break 'outer;
+                        }
+                    } else {
+                        port_errors.push(format!("{}:{} 返回了非预期响应体", target_ip, p));
                     }
-                } else {
-                    port_errors.push(format!("{}:{} 返回了非预期响应体", ip_str, p));
                 }
-            }
-            Ok(resp) => {
-                port_errors.push(format!("{}:{} 返回 HTTP {}", ip_str, p, resp.status()));
-            }
-            Err(e) => {
-                let mut causes = vec![e.to_string()];
-                let mut src = std::error::Error::source(&e);
-                while let Some(cause) = src {
-                    causes.push(cause.to_string());
-                    src = cause.source();
+                Ok(resp) => {
+                    port_errors.push(format!("{}:{} 返回 HTTP {}", target_ip, p, resp.status()));
                 }
-                port_errors.push(format!("{}:{} -> {}", ip_str, p, causes.join(" | caused by: ")));
+                Err(e) => {
+                    let mut causes = vec![e.to_string()];
+                    let mut src = std::error::Error::source(&e);
+                    while let Some(cause) = src {
+                        causes.push(cause.to_string());
+                        src = cause.source();
+                    }
+                    port_errors.push(format!("{}:{} -> {}", target_ip, p, causes.join(" | caused by: ")));
+                }
             }
         }
     }
@@ -189,21 +319,13 @@ pub async fn connect_peer(
 
         // 若允许反向注册，主动告知对方本机的 IP 与端口，实现一次点击双方自动配对
         if payload.reciprocal.unwrap_or(true) {
-            let r_client = client.clone();
-            let target_url = format!("http://{}:{}/api/v1/peers/connect", node.ip, node.port);
-            let my_ip = local_ip.clone();
-            let my_port = local_port;
-            tokio::spawn(async move {
-                let _ = r_client
-                    .post(&target_url)
-                    .json(&serde_json::json!({
-                        "ip": my_ip,
-                        "port": my_port,
-                        "reciprocal": false
-                    }))
-                    .send()
-                    .await;
-            });
+            send_reciprocal_announce(
+                node.ip.clone(),
+                node.port,
+                local_ip,
+                local_port,
+                local_candidates,
+            );
         }
 
         (axum::http::StatusCode::OK, Json(ApiResponse::ok(node)))
@@ -221,15 +343,140 @@ pub async fn connect_peer(
     }
 }
 
-/// 并发扫描本机所有网卡所在的局域网 /24 C段，自动嗅探在线的 LanMesh 节点并实现 IP 漂移自愈与双向配对
+/// 并发扫描已知节点与本机所有网卡所在的局域网 /24 C段，自动嗅探在线的 LanMesh 节点并实现 IP 漂移自愈与双向配对
 pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
+    static SCAN_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = SCAN_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+
     let (local_id, local_port, local_mac, local_ip, candidate_ips) = {
         let cfg = state.config.lock().unwrap();
         let ni = cfg.to_node_info();
         (cfg.node_id.clone(), cfg.port, ni.mac_address, ni.ip, ni.candidate_ips)
     };
 
-    // 收集本机物理 IPv4 /24 子网前缀，始终把主 IP (`local_ip`) 所在子网排在第一位
+    let mut discovered: Vec<NodeInfo> = Vec::new();
+    // Maps node_id -> (chosen_ip, peer_preferred_ip) so dual-NIC secondary IPs don't overwrite primary IP
+    let mut discovered_nodes: HashMap<String, (String, String)> = HashMap::new();
+
+    // Helper to record a discovered peer without letting secondary NICs overwrite its preferred IP
+    let mut record_discovered = |old_node_id: Option<String>, target_ip: String, mut node: NodeInfo| {
+        let peer_preferred_ip = node.ip.clone();
+        if let Some(ref old_id) = old_node_id {
+            if &node.node_id != old_id {
+                state.peers.remove_peer(old_id);
+            }
+        }
+        purge_stale_peers_at_endpoint(state, &target_ip, node.port, &node.node_id);
+
+        if let Some((prev_ip, prev_preferred)) = discovered_nodes.get(&node.node_id).cloned() {
+            let should_upgrade = target_ip == peer_preferred_ip && prev_ip != prev_preferred;
+            if let Some(existing) = discovered.iter_mut().find(|p| p.node_id == node.node_id) {
+                if !existing.candidate_ips.contains(&target_ip) {
+                    existing.candidate_ips.push(target_ip.clone());
+                }
+                if should_upgrade {
+                    existing.ip = target_ip.clone();
+                    existing.candidate_ips.retain(|c| c != &target_ip);
+                    existing.candidate_ips.insert(0, target_ip.clone());
+                    state.peers.upsert_peer(existing.clone());
+                    let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(existing.clone()));
+                    discovered_nodes.insert(node.node_id.clone(), (target_ip, peer_preferred_ip));
+                } else {
+                    state.peers.upsert_peer(existing.clone());
+                }
+            }
+            return;
+        }
+
+        node.ip = target_ip.clone();
+        node.candidate_ips.retain(|c| c != &target_ip);
+        node.candidate_ips.insert(0, target_ip.clone());
+        node.last_seen_unix_ms = chrono::Utc::now().timestamp_millis();
+
+        tracing::info!(
+            "[SUBNET_SCAN] Discovered active peer [{}] ({}) at {}:{}",
+            node.name,
+            node.node_id,
+            node.ip,
+            node.port
+        );
+        state.peers.upsert_peer(node.clone());
+        let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(node.clone()));
+        send_reciprocal_announce(
+            node.ip.clone(),
+            node.port,
+            local_ip.clone(),
+            local_port,
+            candidate_ips.clone(),
+        );
+        discovered_nodes.insert(node.node_id.clone(), (target_ip, peer_preferred_ip));
+        discovered.push(node);
+    };
+
+    // 1. 先直接探活已知缓存节点（使用更充足的超时，确保跨休眠/更换节点ID后立即刷新在线状态）
+    let known_probe_client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(std::time::Duration::from_millis(800))
+        .timeout(std::time::Duration::from_millis(1800))
+        .build()
+        .unwrap_or_default();
+
+    let known_peers: Vec<NodeInfo> = state
+        .peers
+        .get_peers()
+        .into_iter()
+        .filter(|p| {
+            !(p.node_id == local_id
+                || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && p.mac_address == local_mac && p.port == local_port))
+        })
+        .collect();
+
+    use futures_util::StreamExt;
+    let mut known_stream = futures_util::stream::iter(known_peers)
+        .map(|cached_peer| {
+            let client = known_probe_client.clone();
+            async move {
+                let mut ips = Vec::new();
+                if mesh_core::NetworkResolver::is_routable_http_ip(&cached_peer.ip) {
+                    ips.push(cached_peer.ip.clone());
+                }
+                for cand in filter_routable_candidates(&cached_peer.candidate_ips) {
+                    if !cand.contains(':') && !ips.contains(&cand) {
+                        ips.push(cand);
+                    }
+                }
+                for target_ip in ips {
+                    let host = format_http_host(&target_ip);
+                    let url = format!("http://{}:{}/api/v1/node", host, cached_peer.port);
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(api_res) = resp.json::<ApiResponse<NodeInfo>>().await {
+                                if let Some(mut node) = api_res.data {
+                                    node.port = cached_peer.port;
+                                    return Some((cached_peer.node_id, target_ip, node));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        })
+        .buffer_unordered(32);
+
+    while let Some(res) = known_stream.next().await {
+        if let Some((old_node_id, target_ip, node)) = res {
+            let is_self = node.node_id == local_id
+                || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && node.mac_address == local_mac && node.port == local_port);
+            if is_self {
+                continue;
+            }
+            record_discovered(Some(old_node_id), target_ip, node);
+        }
+    }
+
+    // 2. 收集本机物理 IPv4 /24 子网前缀，始终把主 IP (`local_ip`) 所在子网排在第一位
     let mut prefixes: Vec<(u8, u8, u8)> = Vec::new();
     let mut local_ips_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     local_ips_set.insert(local_ip.clone());
@@ -256,12 +503,14 @@ pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
     }
 
     if prefixes.is_empty() {
-        return Vec::new();
+        return discovered;
     }
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_millis(350))
+        .pool_max_idle_per_host(0)
+        .connect_timeout(std::time::Duration::from_millis(600))
+        .timeout(std::time::Duration::from_millis(1200))
         .build()
         .unwrap_or_default();
 
@@ -284,8 +533,6 @@ pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
         }
     }
 
-    let mut discovered = Vec::new();
-    use futures_util::StreamExt;
     let mut stream = futures_util::stream::iter(targets)
         .map(|(ip, port)| {
             let client = client.clone();
@@ -295,7 +542,6 @@ pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
                     if resp.status().is_success() {
                         if let Ok(api_res) = resp.json::<ApiResponse<NodeInfo>>().await {
                             if let Some(mut node) = api_res.data {
-                                node.ip = ip.clone();
                                 node.port = port;
                                 return Some((ip, node));
                             }
@@ -305,52 +551,24 @@ pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
                 None
             }
         })
-        .buffer_unordered(96);
+        .buffer_unordered(128);
 
     while let Some(res) = stream.next().await {
-        if let Some((target_ip, mut node)) = res {
+        if let Some((target_ip, node)) = res {
             let is_self = node.node_id == local_id
                 || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && node.mac_address == local_mac && node.port == local_port);
             if is_self {
                 continue;
             }
-
-            node.ip = target_ip.clone();
-            if !node.candidate_ips.contains(&target_ip) {
-                node.candidate_ips.insert(0, target_ip.clone());
-            }
-            node.last_seen_unix_ms = chrono::Utc::now().timestamp_millis();
-
-            tracing::info!(
-                "[SUBNET_SCAN] Discovered active peer [{}] ({}) at {}:{}",
-                node.name,
-                node.node_id,
-                node.ip,
-                node.port
-            );
-            state.peers.upsert_peer(node.clone());
-            let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(node.clone()));
-
-            // 顺便向对端通知本机信息，实现双向自动发现
-            let reciprocal_url = format!("http://{}:{}/api/v1/peers/connect", node.ip, node.port);
-            let r_client = client.clone();
-            let my_ip = local_ip.clone();
-            let my_port = local_port;
-            tokio::spawn(async move {
-                let _ = r_client
-                    .post(&reciprocal_url)
-                    .json(&serde_json::json!({
-                        "ip": my_ip,
-                        "port": my_port,
-                        "reciprocal": false
-                    }))
-                    .send()
-                    .await;
-            });
-
-            discovered.push(node);
+            record_discovered(None, target_ip, node);
         }
     }
+
+    tracing::info!(
+        "[SUBNET_SCAN] Completed sweep across {:?}, discovered {} active peer(s)",
+        prefixes,
+        discovered.len()
+    );
 
     discovered
 }
@@ -359,9 +577,16 @@ pub async fn scan_local_subnet(state: &Arc<DaemonState>) -> Vec<NodeInfo> {
 pub async fn rescan_peers(
     State(state): State<Arc<DaemonState>>,
 ) -> Json<ApiResponse<Vec<NodeInfo>>> {
+    let local_node = {
+        let cfg = state.config.lock().unwrap();
+        cfg.to_node_info()
+    };
+    let peers_reg = state.peers.clone();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || peers_reg.restart_mdns(&local_node)).await {
+        tracing::warn!("[LAN_INTERACTION] Failed to restart mDNS during rescan: {}", e);
+    }
     let _ = scan_local_subnet(&state).await;
-    let peers = state.peers.get_peers();
-    Json(ApiResponse::ok(peers))
+    Json(ApiResponse::ok(collect_unique_peers(&state)))
 }
 
 /// 移除/遗忘指定对端节点（同时从内存与 SQLite 中彻底清除）

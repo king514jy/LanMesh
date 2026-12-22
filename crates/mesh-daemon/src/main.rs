@@ -559,16 +559,14 @@ async fn main() -> Result<()> {
     };
 
     let peers = PeerRegistry::with_db(conn_arc.clone());
-    let mdns_daemon = match peers.start_mdns(&node_info) {
-        Ok(daemon) => {
+    match peers.restart_mdns(&node_info) {
+        Ok(()) => {
             info!("mDNS discovery service started on _lanmesh._tcp.local. (port: {})", actual_port);
-            Some(daemon)
         }
         Err(e) => {
             warn!("mDNS discovery failed to start: {}", e);
-            None
         }
-    };
+    }
 
     // 后台异步检查 Windows 防火墙入站放行状态（不阻塞冷启动端口就绪）
     tokio::task::spawn_blocking(|| {
@@ -744,11 +742,16 @@ async fn main() -> Result<()> {
     // 启动「对等节点主动健康探活、IP 漂移自愈与局域网主动嗅探」后台协程
     let state_peer_prober = state_arc.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_millis(1500))
-            .build()
-            .unwrap_or_default();
+        let build_probe_client = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .connect_timeout(std::time::Duration::from_millis(800))
+                .timeout(std::time::Duration::from_millis(1800))
+                .build()
+                .unwrap_or_default()
+        };
+        let mut client = build_probe_client();
 
         // 启动后稍等 100 毫秒让后台协程就绪，随后立即并发执行局域网全网快速嗅探与外部挂载探活
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -762,33 +765,100 @@ async fn main() -> Result<()> {
         let _ = routes::peers::scan_local_subnet(&state_peer_prober).await;
 
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(6));
-        let mut last_local_ip = String::new();
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_local_sig: Option<(String, Vec<String>)> = None;
         let mut last_subnet_scan = std::time::Instant::now();
+        let mut last_mdns_refresh = std::time::Instant::now();
         let mut last_mount_probe = std::time::Instant::now();
+        let mut last_wall_clock_ms: i64 = chrono::Utc::now().timestamp_millis();
+        let mut tick_count: u64 = 0;
 
         loop {
             interval.tick().await;
+            tick_count = tick_count.wrapping_add(1);
 
-            let (local_id, local_port, local_mac, local_ip, local_candidates) = {
-                let cfg = state_peer_prober.config.lock().unwrap();
-                let ni = cfg.to_node_info();
-                (cfg.node_id.clone(), cfg.port, ni.mac_address, ni.ip, ni.candidate_ips)
-            };
+            let now = chrono::Utc::now().timestamp_millis();
+            let wall_gap_ms = now.saturating_sub(last_wall_clock_ms);
+            let woke_from_sleep = wall_gap_ms > 30_000;
+            last_wall_clock_ms = now;
 
-            // 1. 检测本机物理局域网 IP 是否因路由器重启或网络重连发生漂移
-            if !last_local_ip.is_empty() && local_ip != last_local_ip && local_ip != "127.0.0.1" {
+            if woke_from_sleep {
                 tracing::info!(
-                    "[LAN_INTERACTION] Local IP shift detected ({} -> {}), initiating immediate subnet rescan & peer sync",
-                    last_local_ip,
-                    local_ip
+                    "[LAN_INTERACTION] System sleep/wake detected (wall-clock gap {}s), rebuilding HTTP client, restarting mDNS & scheduling post-wake discovery",
+                    wall_gap_ms / 1000
                 );
-                let sp_clone = state_peer_prober.clone();
-                tokio::spawn(async move {
-                    let _ = routes::peers::scan_local_subnet(&sp_clone).await;
-                });
+                client = build_probe_client();
                 last_subnet_scan = std::time::Instant::now();
+                last_mdns_refresh = std::time::Instant::now();
+                let sp_wake = state_peer_prober.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let fresh_ni = {
+                        let cfg = sp_wake.config.lock().unwrap();
+                        cfg.to_node_info()
+                    };
+                    let peers_reg = sp_wake.peers.clone();
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || peers_reg.restart_mdns(&fresh_ni)).await {
+                        tracing::warn!("[LAN_INTERACTION] Failed to restart mDNS after wake: {}", e);
+                    }
+                    let found = routes::peers::scan_local_subnet(&sp_wake).await;
+                    if found.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let retry_ni = {
+                            let cfg = sp_wake.config.lock().unwrap();
+                            cfg.to_node_info()
+                        };
+                        let peers_reg_retry = sp_wake.peers.clone();
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || peers_reg_retry.restart_mdns(&retry_ni)).await {
+                            tracing::warn!("[LAN_INTERACTION] Failed to restart mDNS on post-wake retry: {}", e);
+                        }
+                        let _ = routes::peers::scan_local_subnet(&sp_wake).await;
+                    }
+                });
             }
-            last_local_ip = local_ip.clone();
+
+            let local_ni = {
+                let cfg = state_peer_prober.config.lock().unwrap();
+                cfg.to_node_info()
+            };
+            let local_id = local_ni.node_id.clone();
+            let local_port = local_ni.port;
+            let local_mac = local_ni.mac_address.clone();
+            let local_ip = local_ni.ip.clone();
+            let local_candidates = local_ni.candidate_ips.clone();
+
+            let mut v4_cands: Vec<String> = local_candidates
+                .iter()
+                .filter(|ip| !ip.contains(':') && mesh_core::NetworkResolver::is_routable_http_ip(ip))
+                .cloned()
+                .collect();
+            v4_cands.sort();
+            v4_cands.dedup();
+            let current_sig = (local_ip.clone(), v4_cands);
+
+            // 1. 检测本机物理局域网 IP 或网卡列表是否发生漂移/休眠重连
+            if let Some(ref prev_sig) = last_local_sig {
+                if &current_sig != prev_sig && local_ip != "127.0.0.1" && !woke_from_sleep {
+                    tracing::info!(
+                        "[LAN_INTERACTION] Local network signature changed ({:?} -> {:?}), restarting mDNS & initiating subnet rescan",
+                        prev_sig,
+                        current_sig
+                    );
+                    client = build_probe_client();
+                    let peers_reg = state_peer_prober.peers.clone();
+                    let ni_clone = local_ni.clone();
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || peers_reg.restart_mdns(&ni_clone)).await {
+                        tracing::warn!("[LAN_INTERACTION] Failed to restart mDNS after network change: {}", e);
+                    }
+                    let sp_clone = state_peer_prober.clone();
+                    tokio::spawn(async move {
+                        let _ = routes::peers::scan_local_subnet(&sp_clone).await;
+                    });
+                    last_subnet_scan = std::time::Instant::now();
+                    last_mdns_refresh = std::time::Instant::now();
+                }
+            }
+            last_local_sig = Some(current_sig);
 
             let peers = state_peer_prober.peers.get_peers();
             let mut has_unreachable_known_peers = false;
@@ -804,11 +874,20 @@ async fn main() -> Result<()> {
 
                 let needs_hydrate = peer.capabilities.storage_provider.is_none()
                     && peer.capabilities.lan_tools.is_none();
+                let was_offline = (now - peer.last_seen_unix_ms) >= 60_000;
+                let needs_full_sync = needs_hydrate || was_offline || (tick_count % 10 == 0);
 
                 let mut reachable = false;
-                let probe_endpoint = if needs_hydrate { "/api/v1/node" } else { "/api/v1/ping" };
+                let mut identity_changed = false;
+                let mut first_probe_error: Option<String> = None;
+                let probe_endpoint = if needs_full_sync { "/api/v1/node" } else { "/api/v1/ping" };
 
-                let apply_hydrated_node = |peer: &mut mesh_protocol::capability::NodeInfo, ni: mesh_protocol::capability::NodeInfo| {
+                let apply_hydrated_node = |peer: &mut mesh_protocol::capability::NodeInfo, ni: mesh_protocol::capability::NodeInfo, registry: &PeerRegistry| -> bool {
+                    let changed = ni.node_id != peer.node_id || ni.name != peer.name;
+                    if ni.node_id != peer.node_id {
+                        registry.remove_peer(&peer.node_id);
+                        peer.node_id = ni.node_id;
+                    }
                     peer.name = ni.name;
                     peer.version = ni.version;
                     peer.os = ni.os;
@@ -821,58 +900,69 @@ async fn main() -> Result<()> {
                             peer.candidate_ips.push(cip);
                         }
                     }
+                    changed
                 };
 
-                // 1. 优先尝试探测当前记录的主 IP (IPv6 自动包裹方括号以保证合规 URL)
-                let host_str = if peer.ip.contains(':') && !peer.ip.starts_with('[') {
-                    format!("[{}]", peer.ip)
-                } else {
-                    peer.ip.clone()
-                };
-                let primary_url = format!("http://{}:{}{}", host_str, peer.port, probe_endpoint);
-                if let Ok(resp) = client.get(&primary_url).send().await {
-                    if resp.status().is_success() {
-                        if needs_hydrate {
-                            if let Ok(api_res) = resp.json::<mesh_protocol::rest::ApiResponse<mesh_protocol::capability::NodeInfo>>().await {
-                                if let Some(ni) = api_res.data {
-                                    apply_hydrated_node(&mut peer, ni);
-                                }
-                            }
-                        }
-                        reachable = true;
+                // Build ordered routable probe IPs: primary IP first, then routable IPv4, then routable global IPv6 (skipping fe80::)
+                let mut probe_ips: Vec<String> = Vec::new();
+                if mesh_core::NetworkResolver::is_routable_http_ip(&peer.ip) {
+                    probe_ips.push(peer.ip.clone());
+                }
+                for cand_ip in &peer.candidate_ips {
+                    if !cand_ip.contains(':')
+                        && mesh_core::NetworkResolver::is_routable_http_ip(cand_ip)
+                        && !probe_ips.contains(cand_ip)
+                    {
+                        probe_ips.push(cand_ip.clone());
+                    }
+                }
+                for cand_ip in &peer.candidate_ips {
+                    if cand_ip.contains(':')
+                        && mesh_core::NetworkResolver::is_routable_http_ip(cand_ip)
+                        && !probe_ips.contains(cand_ip)
+                    {
+                        probe_ips.push(cand_ip.clone());
                     }
                 }
 
-                // 2. 若主 IP 未连通，自动轮询候选 IP（包含物理 IP 与 VPN 虚拟网卡 IP）进行多径自愈
-                if !reachable {
-                    for cand_ip in peer.candidate_ips.clone() {
-                        if cand_ip == peer.ip || cand_ip == "127.0.0.1" {
-                            continue;
-                        }
-                        let cand_host = if cand_ip.contains(':') && !cand_ip.starts_with('[') {
-                            format!("[{}]", cand_ip)
-                        } else {
-                            cand_ip.clone()
-                        };
-                        let cand_url = format!("http://{}:{}{}", cand_host, peer.port, probe_endpoint);
-                        if let Ok(resp) = client.get(&cand_url).send().await {
-                            if resp.status().is_success() {
+                for probe_ip in probe_ips {
+                    let host_str = if probe_ip.contains(':') && !probe_ip.starts_with('[') {
+                        format!("[{}]", probe_ip)
+                    } else {
+                        probe_ip.clone()
+                    };
+                    let url = format!("http://{}:{}{}", host_str, peer.port, probe_endpoint);
+                    match client.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            if needs_full_sync {
+                                if let Ok(api_res) = resp.json::<mesh_protocol::rest::ApiResponse<mesh_protocol::capability::NodeInfo>>().await {
+                                    if let Some(ni) = api_res.data {
+                                        if apply_hydrated_node(&mut peer, ni, &state_peer_prober.peers) {
+                                            identity_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if probe_ip != peer.ip {
                                 tracing::info!(
                                     "Peer [{}] multi-path resolved: seamlessly switched from {} to active {}",
                                     peer.name,
                                     peer.ip,
-                                    cand_ip
+                                    probe_ip
                                 );
-                                if needs_hydrate {
-                                    if let Ok(api_res) = resp.json::<mesh_protocol::rest::ApiResponse<mesh_protocol::capability::NodeInfo>>().await {
-                                        if let Some(ni) = api_res.data {
-                                            apply_hydrated_node(&mut peer, ni);
-                                        }
-                                    }
-                                }
-                                peer.ip = cand_ip;
-                                reachable = true;
-                                break;
+                                peer.ip = probe_ip;
+                            }
+                            reachable = true;
+                            break;
+                        }
+                        Ok(resp) => {
+                            if first_probe_error.is_none() {
+                                first_probe_error = Some(format!("{} -> HTTP {}", url, resp.status()));
+                            }
+                        }
+                        Err(e) => {
+                            if first_probe_error.is_none() {
+                                first_probe_error = Some(format!("{} -> {}", url, e));
                             }
                         }
                     }
@@ -882,15 +972,29 @@ async fn main() -> Result<()> {
                     any_online_peer = true;
                     peer.last_seen_unix_ms = chrono::Utc::now().timestamp_millis();
                     state_peer_prober.peers.upsert_peer(peer.clone());
-                    if needs_hydrate {
+                    if needs_hydrate || was_offline || identity_changed {
                         let _ = state_peer_prober
                             .ws_sender
-                            .send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(peer));
+                            .send(mesh_protocol::ws::WsServerMessage::PeerDiscovered(peer.clone()));
+                        routes::peers::send_reciprocal_announce(
+                            peer.ip.clone(),
+                            peer.port,
+                            local_ip.clone(),
+                            local_port,
+                            local_candidates.clone(),
+                        );
                     }
                 } else {
                     // 仅当该节点在最近 5 分钟内曾在线、但现在突然失联时，才判定为潜在 IP 漂移失联节点并触发子网嗅探自愈
                     // 超过 5 分钟的历史离线节点属于常规离线状态（如关机/下班/历史测试节点），绝不能高频触发全网风暴扫描
-                    let was_recently_active = (chrono::Utc::now().timestamp_millis() - peer.last_seen_unix_ms) < 5 * 60 * 1000;
+                    let was_recently_active = (now - peer.last_seen_unix_ms) < 5 * 60 * 1000;
+                    if let Some(err_msg) = first_probe_error {
+                        if was_recently_active {
+                            tracing::warn!("[LAN_INTERACTION] Probe failed for recently active peer [{}]: {}", peer.name, err_msg);
+                        } else {
+                            tracing::debug!("[LAN_INTERACTION] Probe failed for offline peer [{}]: {}", peer.name, err_msg);
+                        }
+                    }
                     if was_recently_active {
                         has_unreachable_known_peers = true;
                     }
@@ -900,6 +1004,17 @@ async fn main() -> Result<()> {
             // 3. 若存在近期在线但当前在原 IP 上离线的对端节点，或当前无任何在线节点（兜底路由器拦截组播的场景），且距上次扫描超过 60 秒，自动触发 C 段扫描
             if (has_unreachable_known_peers || !any_online_peer) && last_subnet_scan.elapsed() >= std::time::Duration::from_secs(60) {
                 last_subnet_scan = std::time::Instant::now();
+                client = build_probe_client();
+                if !any_online_peer && last_mdns_refresh.elapsed() >= std::time::Duration::from_secs(300) {
+                    last_mdns_refresh = std::time::Instant::now();
+                    let peers_reg = state_peer_prober.peers.clone();
+                    let ni_clone = local_ni.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = peers_reg.restart_mdns(&ni_clone) {
+                            tracing::warn!("[LAN_INTERACTION] Periodic mDNS refresh failed: {}", e);
+                        }
+                    });
+                }
                 tracing::info!("[LAN_INTERACTION] Triggering automatic subnet discovery sweep (unreachable_known={}, any_online={})...", has_unreachable_known_peers, any_online_peer);
                 let sp_clone = state_peer_prober.clone();
                 tokio::spawn(async move {
@@ -1034,9 +1149,8 @@ async fn main() -> Result<()> {
     })
         .await?;
 
-    if let Some(ref d) = mdns_daemon {
-        let _ = PeerRegistry::unregister_mdns(d, &node_info);
-    }
+    let shutdown_node_info = state_arc.config.lock().unwrap().to_node_info();
+    state_arc.peers.shutdown_mdns(&shutdown_node_info);
 
     info!("LanMesh Daemon exited cleanly.");
     std::process::exit(0);

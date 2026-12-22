@@ -50,6 +50,7 @@ pub fn build_mdns_properties(local_node: &NodeInfo) -> HashMap<String, String> {
 pub struct PeerRegistry {
     peers: Arc<Mutex<HashMap<String, NodeInfo>>>,
     conn: Option<Arc<Mutex<rusqlite::Connection>>>,
+    mdns: Arc<Mutex<Option<ServiceDaemon>>>,
 }
 
 impl PeerRegistry {
@@ -57,6 +58,7 @@ impl PeerRegistry {
         Self {
             peers: Arc::new(Mutex::new(HashMap::new())),
             conn: None,
+            mdns: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -78,6 +80,7 @@ impl PeerRegistry {
         Self {
             peers: Arc::new(Mutex::new(map)),
             conn: Some(conn),
+            mdns: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -312,6 +315,32 @@ impl PeerRegistry {
         let _ = mdns.unregister(&fullname);
         info!("mDNS unregister sent goodbye packet for {}", fullname);
         Ok(())
+    }
+
+    /// Starts or cleanly restarts the managed mDNS daemon so stale sockets after sleep/wake
+    /// or NIC switches are replaced.
+    pub fn restart_mdns(&self, local_node: &NodeInfo) -> Result<()> {
+        let old = self.mdns.lock().unwrap().take();
+        if let Some(old_daemon) = old {
+            let _ = Self::unregister_mdns(&old_daemon, local_node);
+            let _ = old_daemon.shutdown();
+        }
+        let daemon = self.start_mdns(local_node)?;
+        let raced = self.mdns.lock().unwrap().replace(daemon);
+        if let Some(raced_daemon) = raced {
+            let _ = Self::unregister_mdns(&raced_daemon, local_node);
+            let _ = raced_daemon.shutdown();
+        }
+        Ok(())
+    }
+
+    /// Gracefully unregisters and shuts down the managed mDNS daemon if running.
+    pub fn shutdown_mdns(&self, local_node: &NodeInfo) {
+        let old = self.mdns.lock().unwrap().take();
+        if let Some(old_daemon) = old {
+            let _ = Self::unregister_mdns(&old_daemon, local_node);
+            let _ = old_daemon.shutdown();
+        }
     }
 }
 

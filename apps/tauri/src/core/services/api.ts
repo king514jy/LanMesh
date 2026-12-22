@@ -918,7 +918,7 @@ export class ApiService {
 
   public static async rescanPeers(): Promise<DeviceModel[] | null> {
     try {
-      await axios.post(`${this.baseUrl}/api/v1/peers/rescan`, {}, { timeout: 10000 });
+      await axios.post(`${this.baseUrl}/api/v1/peers/rescan`, {}, { timeout: 15000 });
       return await this.fetchPeers();
     } catch {
       return await this.fetchPeers();

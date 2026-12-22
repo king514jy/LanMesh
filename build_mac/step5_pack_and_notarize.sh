@@ -11,7 +11,7 @@ echo "========================================================"
 echo ""
 
 if [[ "$SIGN_IDENTITY" == *"你的"* ]] || [ -z "$SIGN_IDENTITY" ]; then
-    echo "[ERROR] 请先在 build_mac/config.sh 中填写正确的 SIGN_IDENTITY！"
+    echo "[ERROR] 请先在 build_mac/config_local.sh 中填写正确的 SIGN_IDENTITY！"
     exit 1
 fi
 

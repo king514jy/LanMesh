@@ -169,12 +169,17 @@ check_mac_signing_prereqs() {
             echo -e "${GREEN}[OK] 'Developer ID Application' certificate found in Keychain.${NC}"
         fi
 
-        # 3) build_mac/config.sh configuration
+        # 3) build_mac/config.sh + build_mac/config_local.sh configuration
         if [ ! -f "$ROOT_DIR/build_mac/config.sh" ]; then
             has_issue=1
             echo -e "${RED}[MISSING] build_mac/config.sh not found.${NC}"
             echo ""
         else
+            local created_local_cfg=0
+            if [ ! -f "$ROOT_DIR/build_mac/config_local.sh" ]; then
+                created_local_cfg=1
+            fi
+
             eval "$(
                 bash -c '
                     source "$1" >/dev/null 2>&1 || true
@@ -185,6 +190,10 @@ check_mac_signing_prereqs() {
                 ' _ "$ROOT_DIR/build_mac/config.sh"
             )"
 
+            if [ "$created_local_cfg" -eq 1 ] && [ -f "$ROOT_DIR/build_mac/config_local.sh" ]; then
+                echo -e "${YELLOW}[INFO] Created build_mac/config_local.sh template (ignored by git). Please edit it with your signing info.${NC}"
+            fi
+
             local config_bad=0
             if [ -z "$cfg_sign_identity" ] || [[ "$cfg_sign_identity" == *"你的"* ]] \
                 || [ -z "$cfg_team_id" ] || [[ "$cfg_team_id" == *"你的"* ]] \
@@ -194,21 +203,21 @@ check_mac_signing_prereqs() {
 
             if [ "$config_bad" -eq 1 ]; then
                 has_issue=1
-                echo -e "${RED}[MISSING] build_mac/config.sh is not configured yet (SIGN_IDENTITY / TEAM_ID / APPLE_ID).${NC}"
+                echo -e "${RED}[MISSING] build_mac/config_local.sh is not configured yet (SIGN_IDENTITY / TEAM_ID / APPLE_ID).${NC}"
                 echo "  -> View certificate name & Team ID:"
                 echo -e "     ${CYAN}./build_mac/step1_check_cert.sh${NC}"
-                echo "  -> Then edit config.sh:"
-                echo -e "     ${CYAN}open -e build_mac/config.sh${NC}  (or: ${CYAN}nano build_mac/config.sh${NC})"
+                echo "  -> Then edit config_local.sh (auto-created, not tracked by git):"
+                echo -e "     ${CYAN}open -e build_mac/config_local.sh${NC}  (or: ${CYAN}nano build_mac/config_local.sh${NC})"
                 echo ""
             elif [ -n "$identities" ] && ! echo "$identities" | grep -Fq "$cfg_sign_identity"; then
                 has_issue=1
-                echo -e "${RED}[MISMATCH] SIGN_IDENTITY in build_mac/config.sh was not found in Keychain:${NC}"
+                echo -e "${RED}[MISMATCH] SIGN_IDENTITY in build_mac/config_local.sh was not found in Keychain:${NC}"
                 echo "     $cfg_sign_identity"
-                echo "  -> Check exact name and update config.sh:"
-                echo -e "     ${CYAN}./build_mac/step1_check_cert.sh && open -e build_mac/config.sh${NC}"
+                echo "  -> Check exact name and update config_local.sh:"
+                echo -e "     ${CYAN}./build_mac/step1_check_cert.sh && open -e build_mac/config_local.sh${NC}"
                 echo ""
             else
-                echo -e "${GREEN}[OK] build_mac/config.sh configured (${cfg_team_id}).${NC}"
+                echo -e "${GREEN}[OK] build_mac/config_local.sh configured (${cfg_team_id}).${NC}"
             fi
         fi
 
@@ -255,7 +264,8 @@ check_mac_signing_prereqs() {
                     ;;
                 *)
                     echo "Build paused. Run ./build-mac.sh again once certificates and notarization are ready."
-                    exit 0
+                    trap - ERR
+                    exit 2
                     ;;
             esac
         else

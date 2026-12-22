@@ -16,14 +16,42 @@ APPLE_ID="你的AppleID邮箱"
 NOTARY_PROFILE="lanmesh-notary"
 
 # ==============================================================================
-# 以下路径与版本会自动推导，无需修改；若存在 config.local.sh 会自动覆盖上方配置
+# 以下路径与版本会自动推导，无需修改；个人配置请写在同目录 config_local.sh（不提交 Git）
 # ==============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+LOCAL_CONFIG_PATH="$SCRIPT_DIR/config_local.sh"
 
-if [ -f "$SCRIPT_DIR/config.local.sh" ]; then
+if [ ! -f "$LOCAL_CONFIG_PATH" ]; then
+    if [ -f "$SCRIPT_DIR/config.local.sh" ]; then
+        cp "$SCRIPT_DIR/config.local.sh" "$LOCAL_CONFIG_PATH"
+        echo "[INFO] 已从 config.local.sh 复制生成 build_mac/config_local.sh" >&2
+    else
+        cat > "$LOCAL_CONFIG_PATH" << 'EOF'
+#!/usr/bin/env bash
+# ==============================================================================
+# LanMesh macOS 本机签名与公证配置（已加入 .gitignore，不会提交到 Git）
+# ==============================================================================
+
+# 1. 从 ./build_mac/step1_check_cert.sh 输出中复制完整证书名（必须是 Developer ID Application）
+SIGN_IDENTITY="Developer ID Application: 你的名字 (你的10位TeamID)"
+
+# 2. 证书括号里的 10 位 Team ID（例如 A1B2C3D4E5）
+TEAM_ID="你的10位TeamID"
+
+# 3. 你的 Apple 开发者账号邮箱
+APPLE_ID="你的AppleID邮箱"
+
+# 4. 存在本机钥匙串里的公证配置名称（一般不用改）
+NOTARY_PROFILE="lanmesh-notary"
+EOF
+        echo "[INFO] 未找到 build_mac/config_local.sh，已自动生成模板，请修改后重试：build_mac/config_local.sh" >&2
+    fi
+fi
+
+if [ -f "$LOCAL_CONFIG_PATH" ]; then
     # shellcheck source=/dev/null
-    source "$SCRIPT_DIR/config.local.sh"
+    source "$LOCAL_CONFIG_PATH"
 fi
 
 APP_VERSION="1.0.0"

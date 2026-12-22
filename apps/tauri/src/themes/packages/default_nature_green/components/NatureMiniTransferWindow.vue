@@ -724,7 +724,11 @@ onUnmounted(() => {
 async function refreshPeers() {
   isRefreshing.value = true;
   try {
-    await props.fn.devices.fetchPeers();
+    if (props.fn.devices.rescanPeers) {
+      await props.fn.devices.rescanPeers();
+    } else {
+      await props.fn.devices.fetchPeers();
+    }
   } finally {
     setTimeout(() => {
       isRefreshing.value = false;
