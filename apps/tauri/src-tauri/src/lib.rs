@@ -1,10 +1,17 @@
 mod boot_autostart;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 static IS_APP_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct EmbeddedDaemonRuntime {
+    port: u16,
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+static EMBEDDED_DAEMON: OnceLock<Mutex<Option<EmbeddedDaemonRuntime>>> = OnceLock::new();
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -50,38 +57,19 @@ impl Default for WindowStateManager {
     }
 }
 
-fn find_daemon_executable() -> Option<PathBuf> {
-    let current_exe = std::env::current_exe().ok()?;
-    let exe_dir = current_exe.parent()?;
-    let bin_name = if cfg!(windows) { "lan-mesh-daemon.exe" } else { "lan-mesh-daemon" };
-    let candidates = [
-        exe_dir.join(bin_name),
-        exe_dir.join(format!("../{}", bin_name)),
-        exe_dir.join("Contents/MacOS").join(bin_name),
-        exe_dir.join("../../target/debug").join(bin_name),
-        exe_dir.join("../../target/release").join(bin_name),
-        exe_dir.join("../../../target/debug").join(bin_name),
-        exe_dir.join("../../../target/release").join(bin_name),
-        PathBuf::from(format!("target/debug/{}", bin_name)),
-        PathBuf::from(format!("target/release/{}", bin_name)),
-        PathBuf::from(format!("dist/windows/{}", bin_name)),
-        PathBuf::from(format!("dist/mac/{}", bin_name)),
-    ];
-
-    for c in &candidates {
-        if c.exists() {
-            return Some(c.clone());
-        }
-    }
-    None
-}
-
 fn is_local_port_open(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok()
 }
 
-fn resolve_daemon_port() -> u16 {
+pub fn resolve_daemon_port() -> u16 {
+    if let Some(cell) = EMBEDDED_DAEMON.get() {
+        if let Ok(guard) = cell.lock() {
+            if let Some(ref rt) = *guard {
+                return rt.port;
+            }
+        }
+    }
     let mut candidates = Vec::new();
 
     // 1. 系统本地 AppData / LanMesh 目录（Windows & Linux 标准路径）
@@ -140,141 +128,121 @@ fn resolve_daemon_port() -> u16 {
     16850
 }
 
-fn ensure_daemon_running() {
-    let port = resolve_daemon_port();
-    if is_local_port_open(port) {
-        log::info!("Daemon is already running on port {}", port);
-        return;
-    }
-
-    if let Some(daemon_path) = find_daemon_executable() {
-        log::info!("Spawning daemon: {:?}", daemon_path);
-        let work_dir = daemon_path.parent().unwrap_or_else(|| Path::new(""));
-
-        // 确定数据存储目录
-        let mut data_dir_opt = None;
+fn resolve_embedded_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let p = PathBuf::from(local_app_data).join("LanMesh");
             let _ = std::fs::create_dir_all(&p);
-            data_dir_opt = Some(p);
-        } else if Path::new("data").exists() {
-            data_dir_opt = Some(PathBuf::from("data"));
+            return Some(p);
         }
+    }
+    if Path::new("data").exists() {
+        return Some(PathBuf::from("data"));
+    }
+    None
+}
 
-        let mut cmd = Command::new(&daemon_path);
-        if let Some(ref d) = data_dir_opt {
-            cmd.args(&["--data-dir", d.to_str().unwrap_or("data")]);
-        }
-        cmd.current_dir(work_dir);
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let _ = cmd.spawn();
-
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let new_port = resolve_daemon_port();
-            if is_local_port_open(new_port) {
-                log::info!("Daemon successfully started and connected on port {}", new_port);
-                break;
+fn start_embedded_daemon() {
+    let cell = EMBEDDED_DAEMON.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(ref rt) = *guard {
+            if !rt.finished.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
         }
-    } else {
-        log::warn!("Could not find lan-mesh-daemon binary");
+    }
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<mesh_daemon::EmbeddedDaemonHandle>();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_clone = finished.clone();
+    let data_dir = resolve_embedded_data_dir();
+
+    std::thread::Builder::new()
+        .name("lanmesh-daemon".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("Failed to create Tokio runtime for embedded daemon: {}", e);
+                    finished_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let opts = mesh_daemon::DaemonOptions {
+                data_dir,
+                embedded: true,
+                ..Default::default()
+            };
+
+            if let Err(e) = rt.block_on(mesh_daemon::run_daemon(opts, Some(ready_tx))) {
+                log::error!("Embedded daemon exited with error: {}", e);
+            }
+            finished_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .expect("failed to spawn embedded daemon thread");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut ready_rx = ready_rx;
+    loop {
+        match ready_rx.try_recv() {
+            Ok(handle) => {
+                log::info!("Embedded daemon ready on port {}", handle.port);
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = Some(EmbeddedDaemonRuntime {
+                        port: handle.port,
+                        shutdown_tx: handle.shutdown_tx,
+                        finished,
+                    });
+                }
+                break;
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                log::error!("Embedded daemon channel closed before ready");
+                break;
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    log::error!("Timed out waiting for embedded daemon readiness");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 }
 
-fn start_daemon_watchdog() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
-        let port = resolve_daemon_port();
-        if !is_local_port_open(port) {
-            // 避开 Daemon 主动重启时的 1 秒切换窗口
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let recheck_port = resolve_daemon_port();
-            if !is_local_port_open(recheck_port) {
-                log::warn!("Daemon port {} unreachable, attempting auto-recovery...", recheck_port);
-                ensure_daemon_running();
-            }
-        }
+fn trigger_embedded_daemon_shutdown() {
+    let runtime_opt = EMBEDDED_DAEMON.get().and_then(|cell| {
+        cell.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|rt| (rt.shutdown_tx.clone(), rt.finished.clone()))
+        })
     });
-}
 
-fn request_daemon_shutdown(port: u16) {
-    use std::io::Write;
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    if let Ok(mut stream) = TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(600),
-    ) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
-        let request = format!(
-            "POST /api/v1/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            port
-        );
-        let _ = stream.write_all(request.as_bytes());
-        let _ = stream.flush();
+    if let Some((shutdown_tx, finished)) = runtime_opt {
+        if finished.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ = shutdown_tx.send(());
+        for _ in 0..16 {
+            if finished.load(std::sync::atomic::Ordering::SeqCst) {
+                log::info!("Embedded daemon exited cleanly.");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        log::warn!("Embedded daemon did not finish within 800ms shutdown window.");
     }
 }
 
 pub fn shutdown_daemon_and_exit(app: tauri::AppHandle) {
     IS_APP_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let port = resolve_daemon_port();
-    log::info!("Shutting down daemon on port {} before exiting...", port);
-
-    // 1. 发送 HTTP 优雅停机请求
-    request_daemon_shutdown(port);
-
-    // 2. 轮询等待 daemon 进程退出（最多 500ms）
-    let mut exited = false;
-    for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            std::time::Duration::from_millis(30),
-        ).is_err() {
-            exited = true;
-            break;
-        }
-    }
-
-    // 3. 兜底保护：若 daemon 仍未退出，强制终止
-    if !exited {
-        log::warn!("Daemon did not terminate gracefully within timeout, force killing...");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let _ = Command::new("taskkill")
-                .args(&["/F", "/IM", "lan-mesh-daemon.exe"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = Command::new("pkill")
-                .args(&["-f", "lan-mesh-daemon"])
-                .output();
-        }
-    } else {
-        log::info!("Daemon exited cleanly.");
-    }
-
-    // 4. 退出 Tauri 应用程序
+    log::info!("Shutting down embedded daemon before exiting...");
+    trigger_embedded_daemon_shutdown();
     app.exit(0);
 }
 
@@ -1260,9 +1228,6 @@ fn update_tray_locale(app: tauri::AppHandle, locale: String) -> Result<(), Strin
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 确保后台服务启动
-    ensure_daemon_running();
-
     tauri::Builder::default()
         .manage(WindowStateManager::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1439,12 +1404,12 @@ pub fn run() {
             // 启动桌面文件拖拽极速感应后台守护线程
             start_drag_sensing_thread(app.handle().clone());
 
+            // 启动内置核心服务（单进程统一承载，确保权限与生命周期完全一致）
+            start_embedded_daemon();
+
             // 注册系统开机自启动（仅 release 模式生效，与后端设置保持一致）
             let daemon_port = resolve_daemon_port();
             boot_autostart::sync_with_daemon(app, daemon_port);
-
-            // 启动后台服务保活看门狗，意外退出时自动拉起
-            start_daemon_watchdog();
 
             Ok(())
         })
@@ -1492,6 +1457,11 @@ pub fn run() {
             {
                 if !has_visible_windows {
                     show_main_window_inner(_app_handle);
+                }
+            }
+            if let tauri::RunEvent::Exit = _event {
+                if !IS_APP_EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    trigger_embedded_daemon_shutdown();
                 }
             }
         });

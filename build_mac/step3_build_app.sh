@@ -22,8 +22,8 @@ if [ ! -d "$APP_PATH" ]; then
     exit 1
 fi
 
-if [ ! -x "$APP_PATH/Contents/MacOS/lan-mesh-daemon" ]; then
-    echo "[ERROR] 未在 App 内找到可执行的核心守护进程：$APP_PATH/Contents/MacOS/lan-mesh-daemon"
+if [ ! -x "$APP_PATH/Contents/MacOS/LanMesh" ]; then
+    echo "[ERROR] 未在 App 内找到可执行主程序：$APP_PATH/Contents/MacOS/LanMesh"
     exit 1
 fi
 

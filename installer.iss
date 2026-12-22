@@ -2,7 +2,7 @@
 ; Automatically compiled by build.ps1 / build.bat
 
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #endif
 
 #ifndef AppDistDir
@@ -93,10 +93,9 @@ Name: "{autoprograms}\{cm:UninstallProgram,{cm:ShortcutName}}"; Filename: "{unin
 Name: "{autodesktop}\{cm:ShortcutName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 1. 自动为 lan-mesh-daemon 和 LanMesh 主程序添加防火墙入站放行规则，强制 profile=any（同时覆盖专有网络与公用网络），彻底避免用户被阻断或弹出误导性系统窗口
+; 1. 清理旧版 LanMesh Daemon 防火墙规则，并为统一的 LanMesh 主程序添加防火墙入站放行规则，强制 profile=any（同时覆盖专有网络与公用网络）
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanMesh Daemon"""; Flags: runhidden
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanMesh Desktop"""; Flags: runhidden
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanMesh Daemon"" dir=in action=allow program=""{app}\{#DaemonExeName}"" profile=any enable=yes"; Flags: runhidden
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanMesh Desktop"" dir=in action=allow program=""{app}\{#MyAppExeName}"" profile=any enable=yes"; Flags: runhidden
 
 ; 2. 按需将当前物理局域网连接从“公用网络”切换为“专用网络”

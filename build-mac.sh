@@ -594,7 +594,7 @@ echo ""
 # 3. Build Frontend & Rust Core Daemon
 # ------------------------------------------------------------------------------
 echo -e "${CYAN}========================================================${NC}"
-echo -e "${YELLOW}[3/5] Building Frontend Assets & lan-mesh-daemon...     ${NC}"
+echo -e "${YELLOW}[3/5] Building Frontend Assets & Native Plugins...        ${NC}"
 echo -e "${CYAN}========================================================${NC}"
 
 # Frontend Build
@@ -606,7 +606,7 @@ fi
 echo "Building frontend production assets..."
 $PACKAGE_MANAGER run build
 
-# Daemon Build
+# macOS Rust environment for Tauri (which embeds mesh-daemon directly)
 cd "$ROOT_DIR"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 CLANG_RESOURCE_DIR="$(clang --print-resource-dir 2>/dev/null || xcrun clang --print-resource-dir 2>/dev/null || true)"
@@ -620,16 +620,6 @@ if [ "$ARCH_NAME" = "x86_64" ] && [ -d "$ROOT_DIR/bin/macos/x86_64/onnxruntime/l
     export ORT_PREFER_DYNAMIC_LINK=1
     echo -e "${GREEN}[Config] Using x86_64 ONNX Runtime: $ORT_LIB_LOCATION${NC}"
 fi
-echo "Building Rust core daemon (lan-mesh-daemon for ${RUST_TARGET})..."
-cargo build --release --target "$RUST_TARGET" -p mesh-daemon
-
-DAEMON_BIN="$ROOT_DIR/target/${RUST_TARGET}/release/lan-mesh-daemon"
-if [ ! -f "$DAEMON_BIN" ]; then
-    echo -e "${RED}[ERROR] target/${RUST_TARGET}/release/lan-mesh-daemon not found after build!${NC}"
-    exit 1
-fi
-chmod +x "$DAEMON_BIN"
-echo -e "${GREEN}[OK] lan-mesh-daemon built successfully.${NC}"
 echo ""
 
 # Built-in Plugin: lanmesh-image-editor (supports sibling ../lan-mesh-pro; skipped cleanly in pure OSS build)
@@ -704,23 +694,15 @@ if [ -d "$DIST_DIR/LanMesh.app/Contents/Resources/bin" ]; then
     find "$DIST_DIR/LanMesh.app/Contents/Resources/bin" -type f \( -name "*.exe" -o -name "*.dll" \) -delete 2>/dev/null || true
 fi
 
-echo "Embedding lan-mesh-daemon into LanMesh.app/Contents/MacOS/ and package root..."
-mkdir -p "$DIST_DIR/LanMesh.app/Contents/MacOS"
-cp "$DAEMON_BIN" "$DIST_DIR/LanMesh.app/Contents/MacOS/lan-mesh-daemon"
-cp "$DAEMON_BIN" "$DIST_DIR/lan-mesh-daemon"
-chmod +x "$DIST_DIR/LanMesh.app/Contents/MacOS/lan-mesh-daemon"
-chmod +x "$DIST_DIR/lan-mesh-daemon"
-
-# Bundle x86_64 ONNX Runtime dylib alongside lan-mesh-daemon
+# Bundle x86_64 ONNX Runtime dylib alongside LanMesh executable
 if [ "$ARCH_NAME" = "x86_64" ] && [ -d "$ROOT_DIR/bin/macos/x86_64/onnxruntime/lib" ]; then
     echo "Embedding x86_64 ONNX Runtime dylib into Frameworks and package root..."
     mkdir -p "$DIST_DIR/LanMesh.app/Contents/Frameworks"
     cp -P "$ROOT_DIR/bin/macos/x86_64/onnxruntime/lib"/libonnxruntime*.dylib "$DIST_DIR/LanMesh.app/Contents/Frameworks/"
     cp -P "$ROOT_DIR/bin/macos/x86_64/onnxruntime/lib"/libonnxruntime*.dylib "$DIST_DIR/"
-    if command -v install_name_tool >/dev/null 2>&1; then
-        install_name_tool -add_rpath "@executable_path/../Frameworks" "$DIST_DIR/LanMesh.app/Contents/MacOS/lan-mesh-daemon" 2>/dev/null || true
-        install_name_tool -add_rpath "@executable_path" "$DIST_DIR/LanMesh.app/Contents/MacOS/lan-mesh-daemon" 2>/dev/null || true
-        install_name_tool -add_rpath "@executable_path" "$DIST_DIR/lan-mesh-daemon" 2>/dev/null || true
+    if command -v install_name_tool >/dev/null 2>&1 && [ -f "$DIST_DIR/LanMesh.app/Contents/MacOS/LanMesh" ]; then
+        install_name_tool -add_rpath "@executable_path/../Frameworks" "$DIST_DIR/LanMesh.app/Contents/MacOS/LanMesh" 2>/dev/null || true
+        install_name_tool -add_rpath "@executable_path" "$DIST_DIR/LanMesh.app/Contents/MacOS/LanMesh" 2>/dev/null || true
     fi
 fi
 
@@ -797,17 +779,6 @@ cat << 'EOF' > "$DIST_DIR/start.sh"
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
-
-# Launch daemon in background if not already active
-if ! pgrep -x "lan-mesh-daemon" > /dev/null 2>&1; then
-    echo "Starting LanMesh Core Daemon in background..."
-    if [ -x "./LanMesh.app/Contents/MacOS/lan-mesh-daemon" ]; then
-        ./LanMesh.app/Contents/MacOS/lan-mesh-daemon > /dev/null 2>&1 &
-    elif [ -x "./lan-mesh-daemon" ]; then
-        ./lan-mesh-daemon > /dev/null 2>&1 &
-    fi
-    sleep 1
-fi
 
 echo "Opening LanMesh.app..."
 open "./LanMesh.app"

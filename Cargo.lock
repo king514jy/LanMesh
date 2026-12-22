@@ -3424,9 +3424,10 @@ dependencies = [
 
 [[package]]
 name = "lan-mesh-tauri"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "log",
+ "mesh-daemon",
  "objc2",
  "objc2-app-kit",
  "objc2-core-graphics",
@@ -3442,6 +3443,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
+ "tokio",
  "windows 0.58.0",
 ]
 
@@ -3826,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-compute"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3840,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydoc",
  "anyhow",
@@ -3895,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3931,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-ocr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "geo",
@@ -3948,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "serde",
@@ -3958,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-screenshot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arboard",

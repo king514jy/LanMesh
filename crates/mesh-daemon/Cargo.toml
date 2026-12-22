@@ -6,9 +6,17 @@ authors.workspace = true
 license.workspace = true
 description = "Headless daemon and API server for LanMesh, deployable to NAS/Docker/PC"
 
+[lib]
+name = "mesh_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "lan-mesh-daemon"
 path = "src/main.rs"
+
+[features]
+default = ["standalone-winres"]
+standalone-winres = []
 
 [dependencies]
 mesh-protocol.workspace = true

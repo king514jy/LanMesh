@@ -54,10 +54,12 @@ pub async fn shutdown_daemon(
 ) -> Json<ApiResponse<bool>> {
     info!("Received client shutdown request, initiating graceful shutdown...");
     let _ = state.shutdown_tx.send(());
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        std::process::exit(0);
-    });
+    if !crate::is_embedded_mode() {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            std::process::exit(0);
+        });
+    }
     Json(ApiResponse::ok(true))
 }
 

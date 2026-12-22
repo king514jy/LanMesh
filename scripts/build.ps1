@@ -262,25 +262,10 @@ if ($SkipFrontend) {
 }
 
 # ------------------------------------------------------------------------------
-# 3. Build Core Daemon (Rust lan-mesh-daemon)
+# 3. Core Daemon is embedded directly into LanMesh.exe (standalone binary only for Docker/headless)
 # ------------------------------------------------------------------------------
 Write-Host ""
-Write-Host "[3/5] 编译后台核心守护进程 (lan-mesh-daemon)..." -ForegroundColor Yellow
-
-if ($SkipDaemon) {
-    Write-Host "  [SKIP] 跳过 Daemon 构建 (--SkipDaemon)" -ForegroundColor DarkGray
-} else {
-    & cargo build --release -p mesh-daemon
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "[ERROR] 后台核心守护进程编译失败!" -ForegroundColor Red
-        exit 1
-    }
-    if (-not (Test-Path "$rootDir\target\release\lan-mesh-daemon.exe")) {
-        Write-Host "[ERROR] 未在 target\release 下找到 lan-mesh-daemon.exe!" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "  [OK] 后台核心守护进程编译成功: target\release\lan-mesh-daemon.exe" -ForegroundColor Green
-}
+Write-Host "[3/5] 桌面版已内置核心服务 (跳过独立 lan-mesh-daemon.exe 编译)..." -ForegroundColor Yellow
 
 Write-Host ""
 Write-Host "[3.5/5] 编译并同步原生插件与 WorkBuddy 专家包 (Release)..." -ForegroundColor Yellow
@@ -361,10 +346,7 @@ Copy-Item -Path $rawExe -Destination "$distPackageDir\LanMesh.exe" -Force
 # 同时在 dist 根目录下输出一份独立的带版本号主程序: LanMesh-<version>.exe
 Copy-Item -Path $versionedExePath -Destination "$distBaseDir\$versionedExeName" -Force
 
-# 拷贝核心守护进程
-Copy-Item -Path "$rootDir\target\release\lan-mesh-daemon.exe" -Destination "$distPackageDir\lan-mesh-daemon.exe" -Force
-
-# 随包内置 MSVC x64 CRT 运行库，确保未安装 VC++ Redist 的目标电脑也能直接运行 lan-mesh-daemon.exe
+# 随包内置 MSVC x64 CRT 运行库，确保未安装 VC++ Redist 的目标电脑也能直接运行 LanMesh.exe
 $crtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "concrt140.dll")
 $crtSearchDirs = @()
 foreach ($vsBase in @("C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio")) {

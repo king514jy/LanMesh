@@ -1,9 +1,9 @@
 {
-    "version":  "0.1.1",
-    "last_built_version":  "0.1.1",
+    "version":  "0.1.2",
+    "last_built_version":  "0.1.2",
     "last_major":  0,
     "last_minor":  1,
-    "last_patch":  1,
-    "build_count":  2,
-    "last_build_time":  "2026-12-21 13:41:24"
+    "last_patch":  2,
+    "build_count":  3,
+    "last_build_time":  "2026-12-22 12:53:08"
 }

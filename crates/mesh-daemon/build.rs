@@ -10,13 +10,13 @@ fn main() {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "standalone-winres"))]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_resources();
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "standalone-winres"))]
 fn embed_windows_resources() {
     let mut res = tauri_winres::WindowsResource::new();
 
