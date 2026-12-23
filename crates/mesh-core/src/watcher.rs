@@ -648,7 +648,7 @@ impl DirectoryScanner {
                 }
             });
 
-        let conn_guard = conn.lock().unwrap();
+        let conn_guard = crate::lock_conn_safe(conn);
         MeshDatabase::upsert_file_with_dims(
             &conn_guard,
             &hash,
@@ -699,62 +699,66 @@ impl MeshWatcher {
         let watched_paths_clone = watched_paths.clone();
 
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            match res {
-                Ok(event) => match event.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) => {
-                        for path in event.paths {
-                            if DirectoryScanner::is_ignored_path(&path) {
-                                continue;
-                            }
-                            if !path.exists() {
-                                // 重命名或移走事件的旧路径已不存在，从数据库移除旧路径并登记孤儿检查
-                                let path_str = path.to_string_lossy().to_string();
-                                if let Ok(conn_guard) = conn.lock() {
-                                    let _ = MeshDatabase::remove_file_by_path(&conn_guard, &path_str);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match res {
+                    Ok(event) => match event.kind {
+                        EventKind::Create(_) | EventKind::Modify(_) => {
+                            for path in event.paths {
+                                if DirectoryScanner::is_ignored_path(&path) {
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if path.is_file() {
-                                if let Err(e) = DirectoryScanner::index_single_file(&path, &conn) {
-                                    let is_locked = e
-                                        .downcast_ref::<std::io::Error>()
-                                        .map(|io| io.raw_os_error() == Some(32))
-                                        .unwrap_or(false);
-                                    if is_locked {
-                                        debug!("File temporarily locked by another writer, skipping: {:?}", path);
+                                if !path.exists() {
+                                    // 重命名或移走事件的旧路径已不存在，从数据库移除旧路径并登记孤儿检查
+                                    let path_str = path.to_string_lossy().to_string();
+                                    let conn_guard = crate::lock_conn_safe(&conn);
+                                    let _ = MeshDatabase::remove_file_by_path(&conn_guard, &path_str);
+                                    continue;
+                                }
+                                if path.is_file() {
+                                    if let Err(e) = DirectoryScanner::index_single_file(&path, &conn) {
+                                        let is_locked = e
+                                            .downcast_ref::<std::io::Error>()
+                                            .map(|io| io.raw_os_error() == Some(32))
+                                            .unwrap_or(false);
+                                        if is_locked {
+                                            debug!("File temporarily locked by another writer, skipping: {:?}", path);
+                                        } else {
+                                            warn!("Watcher index error on {:?}: {}", path, e);
+                                        }
                                     } else {
-                                        warn!("Watcher index error on {:?}: {}", path, e);
-                                    }
-                                } else {
-                                    if let Some(ref generator) = tg {
-                                        // 唤醒单队列缩略图池处理新增媒体文件
-                                        generator.wake_feeder();
-                                    }
-                                    if let Some(ref cb) = on_file_indexed {
-                                        cb(path.clone());
+                                        if let Some(ref generator) = tg {
+                                            // 唤醒单队列缩略图池处理新增媒体文件
+                                            generator.wake_feeder();
+                                        }
+                                        if let Some(ref cb) = on_file_indexed {
+                                            cb(path.clone());
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    EventKind::Remove(_) => {
-                        for path in event.paths {
-                            if DirectoryScanner::is_ignored_path(&path) {
-                                continue;
-                            }
-                            let path_str = path.to_string_lossy().to_string();
-                            if let Ok(conn_guard) = conn.lock() {
+                        EventKind::Remove(_) => {
+                            for path in event.paths {
+                                if DirectoryScanner::is_ignored_path(&path) {
+                                    continue;
+                                }
+                                let path_str = path.to_string_lossy().to_string();
+                                let conn_guard = crate::lock_conn_safe(&conn);
                                 if let Err(e) = MeshDatabase::remove_file_by_path(&conn_guard, &path_str) {
                                     error!("Watcher remove error on {}: {}", path_str, e);
                                 }
                             }
                         }
+                        _ => {}
+                    },
+                    Err(e) => {
+                        error!("Filesystem watch error: {}", e);
                     }
-                    _ => {}
-                },
-                Err(e) => {
-                    error!("Filesystem watch error: {}", e);
                 }
+            }));
+
+            if let Err(err) = result {
+                error!("Filesystem watcher callback panicked: {:?}", err);
             }
         })?;
 
@@ -767,7 +771,7 @@ impl MeshWatcher {
     pub fn watch_dir<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         let p = path.as_ref().to_path_buf();
         self._watcher.watch(&p, RecursiveMode::Recursive)?;
-        let mut paths = self.watched_paths.lock().unwrap();
+        let mut paths = self.watched_paths.lock().unwrap_or_else(|e| e.into_inner());
         paths.push(p);
         Ok(())
     }

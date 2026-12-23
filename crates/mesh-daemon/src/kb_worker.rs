@@ -100,7 +100,7 @@ impl KbIndexingWorker {
             return false;
         }
 
-        let mut dedup_guard = self.dedup.lock().unwrap();
+        let mut dedup_guard = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
         if dedup_guard.contains(&path) {
             return false;
         }
@@ -110,7 +110,7 @@ impl KbIndexingWorker {
 
         {
             let (lock, cvar) = &*self.queue_state;
-            let mut q = lock.lock().unwrap();
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(path);
             cvar.notify_one();
         }
@@ -210,7 +210,7 @@ impl KbIndexingWorker {
 
         // 1. 若队列中还有待处理任务，或者有 Worker 正在处理，则严格判定为运行中 (is_active)
         if q_len > 0 || in_flight > 0 {
-            let current_file = self.current_file.lock().unwrap().clone();
+            let current_file = self.current_file.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Some(KbWorkerSnapshot {
                 is_active: true,
                 is_completed: false,
@@ -229,7 +229,7 @@ impl KbIndexingWorker {
             self.total_processed.store(total, Ordering::SeqCst);
             self.last_completed_at.store(now, Ordering::SeqCst);
             last_done = now;
-            *self.current_file.lock().unwrap() = None;
+            *self.current_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
 
         if now.saturating_sub(last_done) > 4000 {
@@ -259,28 +259,40 @@ impl KbIndexingWorker {
         mesh_core::set_current_thread_priority_below_normal();
 
         loop {
-            let next_file = {
-                let (lock, cvar) = &*self.queue_state;
-                let mut q = lock.lock().unwrap();
-                while q.is_empty() {
-                    let in_flight = self.in_flight.load(Ordering::SeqCst);
-                    let total = self.total_enqueued.load(Ordering::SeqCst);
-                    if in_flight == 0
-                        && total > 0
-                        && self.last_completed_at.load(Ordering::SeqCst) == 0
-                    {
-                        self.total_processed.store(total, Ordering::SeqCst);
-                        let now = chrono::Utc::now().timestamp_millis() as u64;
-                        self.last_completed_at.store(now, Ordering::SeqCst);
-                        *self.current_file.lock().unwrap() = None;
+            let next_file = loop {
+                let mut should_notify = false;
+                let popped = {
+                    let (lock, cvar) = &*self.queue_state;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if !q.is_empty() {
+                            break q.pop_front();
+                        }
+                        let in_flight = self.in_flight.load(Ordering::SeqCst);
+                        let total = self.total_enqueued.load(Ordering::SeqCst);
+                        if in_flight == 0
+                            && total > 0
+                            && self.last_completed_at.load(Ordering::SeqCst) == 0
+                        {
+                            self.total_processed.store(total, Ordering::SeqCst);
+                            let now = chrono::Utc::now().timestamp_millis() as u64;
+                            self.last_completed_at.store(now, Ordering::SeqCst);
+                            should_notify = true;
+                            break None;
+                        }
 
-                        // 批次处理完毕，异步刷新知识大厅缓存并通知前端实时刷新
-                        crate::routes::kb::notify_kb_updated(self.state.clone(), "kb_indexed");
+                        q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
+                };
 
-                    q = cvar.wait(q).unwrap();
+                if should_notify {
+                    *self.current_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    // 批次处理完毕（已释放 queue_state 锁），异步刷新知识大厅缓存并通知前端实时刷新
+                    crate::routes::kb::notify_kb_updated(self.state.clone(), "kb_indexed");
+                    continue;
                 }
-                q.pop_front()
+
+                break popped;
             };
 
             let Some(file_path) = next_file else {
@@ -299,12 +311,12 @@ impl KbIndexingWorker {
 
             // 维护去重表与单调递增的进度计数
             {
-                let mut dedup_guard = self.dedup.lock().unwrap();
+                let mut dedup_guard = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
                 dedup_guard.remove(&file_path);
             }
             self.total_processed.fetch_add(1, Ordering::SeqCst);
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            *self.current_file.lock().unwrap() = None;
+            *self.current_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
             // 协同让行与传输抢占策略 (Cooperative Yielding & Preemption)
             if is_newly_indexed {
@@ -370,7 +382,7 @@ impl KbIndexingWorker {
 
         // 仅确认需要实际解析的新文档后才更新当前处理文件名，避免已索引跳过项在前端闪烁“正在阅读”
         let file_name = file_path.file_name().map(|n| n.to_string_lossy().to_string());
-        *self.current_file.lock().unwrap() = file_name;
+        *self.current_file.lock().unwrap_or_else(|e| e.into_inner()) = file_name;
 
         // 3. 在 catch_unwind 下同步解析文档 (独立线程执行，无跨运行时调用)
         let file_path_owned = file_path.to_path_buf();

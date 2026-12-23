@@ -711,12 +711,177 @@ fn get_window_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// 检查 Windows 当前是否真正处于外部进程发起的系统级 OLE 拖拽（DoDragDrop）状态。
-/// 用于精准过滤窗口移动/缩放、划选文本、拉动滚动条以及软件内部普通拖拽，
-/// 同时完整兼容资源管理器、桌面以及 QQ/微信/VS Code 等第三方软件的文件拖出。
+/// 判断外部进程名（小写）是否属于已知可提供真实文件拖拽（CF_HDROP）的来源应用。
+/// 用于过滤 Photoshop 图层/面板、浏览器文本/链接/标签页、IDE/Office 内部拖拽等非文件 OLE 拖拽。
+fn is_allowed_file_drag_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        // 文件管理器与快速搜索
+        "everything.exe"
+            | "totalcmd.exe"
+            | "totalcmd64.exe"
+            | "dopus.exe"
+            | "files.exe"
+            | "xyplorer.exe"
+            | "q-dir.exe"
+            | "freecommander.exe"
+            | "onecommander.exe"
+            | "doublecmd.exe"
+            | "multicommander.exe"
+            | "listary.exe"
+            | "tagspaces.exe"
+            // 压缩包管理器
+            | "7zfm.exe"
+            | "winrar.exe"
+            | "bandizip.exe"
+            | "peazip.exe"
+            | "360zip.exe"
+            | "haozip.exe"
+            | "kuaizip.exe"
+            // 即时通讯工具（支持拖出文件/图片）
+            | "wechat.exe"
+            | "weixin.exe"
+            | "wxwork.exe"
+            | "qq.exe"
+            | "tim.exe"
+            | "dingtalk.exe"
+            | "feishu.exe"
+            | "lark.exe"
+            | "telegram.exe"
+            // 素材库 / 看图 / 截图工具
+            | "eagle.exe"
+            | "billfish.exe"
+            | "xnviewmp.exe"
+            | "xnview.exe"
+            | "honeyview.exe"
+            | "bandiview.exe"
+            | "irfanview.exe"
+            | "i_view64.exe"
+            | "i_view32.exe"
+            | "fsviewer.exe"
+            | "mesh-screenshot.exe"
+    )
+}
+
 #[cfg(windows)]
-fn is_system_ole_dragging(start_tid: u32, start_pid: u32) -> bool {
+fn get_process_exe_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+
+    if !ok || len == 0 {
+        return None;
+    }
+
+    let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let file_name = full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if file_name.is_empty() {
+        None
+    } else {
+        Some(file_name.to_ascii_lowercase())
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ShellWindowContext {
+    is_excluded_shell_ui: bool,
+    is_shell_file_view: bool,
+    is_explorer_file_root: bool,
+}
+
+#[cfg(windows)]
+fn is_excluded_shell_ui_class(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+        || cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        || cls.eq_ignore_ascii_case("TaskListThumbnailWnd")
+        || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+}
+
+#[cfg(windows)]
+fn inspect_shell_window_context(hwnd: windows::Win32::Foundation::HWND) -> ShellWindowContext {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT, GA_ROOT};
+
+    let mut ctx = ShellWindowContext::default();
+    if hwnd.0.is_null() {
+        return ctx;
+    }
+
+    let mut cur = hwnd;
+    for _ in 0..16 {
+        if cur.0.is_null() {
+            break;
+        }
+        let cls = get_window_class_name(cur);
+        if is_excluded_shell_ui_class(&cls) {
+            ctx.is_excluded_shell_ui = true;
+        }
+        if cls.eq_ignore_ascii_case("SHELLDLL_DefView")
+            || cls.eq_ignore_ascii_case("DUIViewWndClassName")
+            || cls.eq_ignore_ascii_case("NamespaceTreeControl")
+        {
+            ctx.is_shell_file_view = true;
+        }
+        let parent = unsafe { GetAncestor(cur, GA_PARENT) };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if !root.0.is_null() {
+        let root_cls = get_window_class_name(root);
+        if is_excluded_shell_ui_class(&root_cls) {
+            ctx.is_excluded_shell_ui = true;
+        }
+        if root_cls.eq_ignore_ascii_case("CabinetWClass")
+            || root_cls.eq_ignore_ascii_case("ExploreWClass")
+            || root_cls.eq_ignore_ascii_case("Progman")
+            || root_cls.eq_ignore_ascii_case("WorkerW")
+        {
+            ctx.is_explorer_file_root = true;
+        }
+    }
+
+    ctx
+}
+
+/// 检查 Windows 当前是否真正处于外部进程发起的系统级文件 OLE 拖拽（DoDragDrop）状态。
+/// 用于精准过滤窗口移动/缩放、划选文本、拉动滚动条、任务栏拖拽以及 Photoshop 图层/浏览器链接等非文件内部拖拽，
+/// 同时完整兼容资源管理器、桌面、系统文件对话框以及第三方文件/IM/素材工具的文件拖出。
+#[cfg(windows)]
+fn is_system_ole_dragging(
+    start_hwnd: windows::Win32::Foundation::HWND,
+    start_tid: u32,
+    start_pid: u32,
+) -> bool {
     use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
         IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
@@ -749,6 +914,7 @@ fn is_system_ole_dragging(start_tid: u32, start_pid: u32) -> bool {
     }
 
     let mut ole_capture_detected = false;
+    let mut ole_capture_pid = 0u32;
     for &tid in &tids_to_check[..tid_count] {
         let mut gti = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -775,29 +941,68 @@ fn is_system_ole_dragging(start_tid: u32, start_pid: u32) -> bool {
                 let cls = get_window_class_name(gti.hwndCapture);
                 if cls.eq_ignore_ascii_case("CLIPBRDWNDCLASS") {
                     ole_capture_detected = true;
+                    ole_capture_pid = capture_pid;
                 }
             }
         }
     }
 
-    if ole_capture_detected {
-        return true;
-    }
-
     // 3. 兜底检测：Windows Shell 拖拽预览缩略图窗口（SysDragImage）处于可见状态
+    let mut drag_img_visible = false;
+    let mut drag_img_pid = 0u32;
     if let Ok(drag_img_hwnd) = unsafe { FindWindowW(w!("SysDragImage"), PCWSTR::null()) } {
         if !drag_img_hwnd.0.is_null() && unsafe { IsWindowVisible(drag_img_hwnd) }.as_bool() {
+            drag_img_visible = true;
+            unsafe { GetWindowThreadProcessId(drag_img_hwnd, Some(&mut drag_img_pid)) };
+        }
+    }
+
+    if !ole_capture_detected && !drag_img_visible {
+        return false;
+    }
+
+    // 4. 解析权威拖拽源进程并过滤非文件拖拽来源（如 Photoshop 图层、浏览器链接/文本、任务栏等）
+    let source_pid = [ole_capture_pid, drag_img_pid, start_pid, fg_pid]
+        .into_iter()
+        .find(|&pid| pid != 0)
+        .unwrap_or(0);
+    if source_pid == 0 || source_pid == self_pid {
+        return false;
+    }
+
+    let Some(source_exe) = get_process_exe_name(source_pid) else {
+        return false;
+    };
+
+    if source_exe == "explorer.exe" {
+        let explorer_hwnd = if start_pid == source_pid && !start_hwnd.0.is_null() {
+            start_hwnd
+        } else if fg_pid == source_pid && !fg_hwnd.0.is_null() {
+            fg_hwnd
+        } else {
+            HWND::default()
+        };
+        if explorer_hwnd.0.is_null() {
+            return false;
+        }
+        let ctx = inspect_shell_window_context(explorer_hwnd);
+        return !ctx.is_excluded_shell_ui && (ctx.is_shell_file_view || ctx.is_explorer_file_root);
+    }
+
+    if start_pid == source_pid && !start_hwnd.0.is_null() {
+        let ctx = inspect_shell_window_context(start_hwnd);
+        if !ctx.is_excluded_shell_ui && ctx.is_shell_file_view {
             return true;
         }
     }
 
-    false
+    is_allowed_file_drag_exe(&source_exe)
 }
 
 pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
     #[cfg(windows)]
     std::thread::spawn(move || {
-        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Foundation::{HWND, POINT};
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
         use windows::Win32::UI::WindowsAndMessaging::{
             GetCursorPos, GetWindowThreadProcessId, WindowFromPoint,
@@ -806,19 +1011,31 @@ pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
         let mut is_down = false;
         let mut is_dragging = false;
         let mut start_pt = POINT { x: 0, y: 0 };
+        let mut start_hwnd = HWND::default();
         let mut start_tid = 0u32;
         let mut start_pid = 0u32;
 
         loop {
+            if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+
             std::thread::sleep(std::time::Duration::from_millis(
                 if is_down { 30 } else { 120 },
             ));
 
+            if IS_APP_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+
             let state = app.state::<WindowStateManager>();
             if !state.drag_sensing_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                if is_dragging {
+                if is_dragging || is_down {
                     is_dragging = false;
                     is_down = false;
+                    start_hwnd = HWND::default();
+                    start_tid = 0;
+                    start_pid = 0;
                     hide_capsule_window_inner(&app);
                     let _ = app.emit("global-drag-state", false);
                 }
@@ -835,7 +1052,7 @@ pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
                 if !is_down {
                     is_down = true;
                     start_pt = cur_pt;
-                    let start_hwnd = unsafe { WindowFromPoint(cur_pt) };
+                    start_hwnd = unsafe { WindowFromPoint(cur_pt) };
                     start_pid = 0;
                     start_tid = if !start_hwnd.0.is_null() {
                         unsafe { GetWindowThreadProcessId(start_hwnd, Some(&mut start_pid)) }
@@ -853,7 +1070,7 @@ pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
                             false
                         };
 
-                        if !is_main_focused && is_system_ole_dragging(start_tid, start_pid) {
+                        if !is_main_focused && is_system_ole_dragging(start_hwnd, start_tid, start_pid) {
                             is_dragging = true;
                             show_capsule_window_inner(&app);
                             let _ = app.emit("global-drag-state", true);
@@ -863,13 +1080,16 @@ pub fn start_drag_sensing_thread(app: tauri::AppHandle) {
             } else {
                 if is_down {
                     is_down = false;
+                    start_hwnd = HWND::default();
                     start_tid = 0;
                     start_pid = 0;
                 }
                 if is_dragging {
                     is_dragging = false;
-                    hide_capsule_window_inner(&app);
                     let _ = app.emit("global-drag-state", false);
+                    // 等待可能正在派发的 WindowEvent::DragDrop(Drop) 完成展开标记，再兜底隐藏胶囊
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    hide_capsule_window_inner(&app);
                 }
             }
         }
@@ -1465,4 +1685,49 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_file_drag_exe;
+
+    #[test]
+    fn filters_non_file_drag_applications() {
+        for exe in [
+            "photoshop.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "winword.exe",
+            "code.exe",
+            "figma.exe",
+            "blender.exe",
+            "adobe premiere pro.exe",
+            "explorer.exe",
+        ] {
+            assert!(
+                !is_allowed_file_drag_exe(exe),
+                "expected {exe} to be filtered out from generic OLE file drag"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_known_file_providing_applications() {
+        for exe in [
+            "everything.exe",
+            "totalcmd64.exe",
+            "7zfm.exe",
+            "winrar.exe",
+            "wechat.exe",
+            "weixin.exe",
+            "qq.exe",
+            "feishu.exe",
+            "eagle.exe",
+        ] {
+            assert!(
+                is_allowed_file_drag_exe(exe),
+                "expected {exe} to be allowed for file drag sensing"
+            );
+        }
+    }
 }

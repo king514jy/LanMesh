@@ -290,7 +290,15 @@ pub fn spawn_background_overview_refresh(state: Arc<DaemonState>) {
         return;
     }
 
-    tokio::spawn(async move {
+    let handle = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| state.runtime_handle.clone());
+    let Some(handle) = handle else {
+        OVERVIEW_REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+
+    handle.spawn(async move {
         let conn_arc = state.content_read_conn.clone();
         let res = tokio::task::spawn_blocking(move || {
             let conn = mesh_core::lock_conn_safe(&conn_arc);
@@ -309,7 +317,15 @@ pub fn spawn_background_overview_refresh(state: Arc<DaemonState>) {
 /// 知识库内容/卡片/分类变更后，立即失效全景缓存、后台重算并广播 WebSocket 事件通知前端自动刷新
 pub fn notify_kb_updated(state: Arc<DaemonState>, reason: impl Into<String>) {
     let reason = reason.into();
-    tokio::spawn(async move {
+    let handle = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| state.runtime_handle.clone());
+    let Some(handle) = handle else {
+        let _ = state.ws_sender.send(mesh_protocol::ws::WsServerMessage::KbUpdated { reason });
+        return;
+    };
+
+    handle.spawn(async move {
         {
             let mut w = OVERVIEW_CACHE.write().await;
             *w = None;
@@ -765,5 +781,61 @@ pub async fn toggle_agentic_kb_handler(
         Json(ApiResponse::ok(worker.get_status()))
     } else {
         Json(ApiResponse::err(503, "Agentic KB Worker not ready".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::{MeshClipboard, MeshConfig, MeshDatabase, PeerRegistry, ThumbnailGenerator};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn notify_kb_updated_from_plain_os_thread_does_not_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "lanmesh_kb_notify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let (state, mut ws_rx) = rt.block_on(async {
+            let conn = Arc::new(Mutex::new(MeshDatabase::open_in_memory().unwrap()));
+            let config = MeshConfig {
+                data_dir: temp_dir.clone(),
+                ..Default::default()
+            };
+            let peers = PeerRegistry::new();
+            let (clip, _) = MeshClipboard::new();
+            let clipboard = Arc::new(clip);
+            let thumbnails = Arc::new(ThumbnailGenerator::new(&temp_dir));
+            DaemonState::new(config, conn, peers, clipboard, thumbnails)
+        });
+        let state_arc = Arc::new(state);
+        assert!(state_arc.runtime_handle.is_some());
+
+        // 从纯 OS 线程（无 Tokio 上下文）调用 notify_kb_updated，验证不会 panic 且能正常发送 WsServerMessage::KbUpdated
+        let state_bg = state_arc.clone();
+        std::thread::spawn(move || {
+            notify_kb_updated(state_bg, "kb_indexed");
+        })
+        .join()
+        .expect("notify_kb_updated from OS thread must not panic");
+
+        let msg = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.recv()).await
+            })
+            .expect("timed out waiting for KbUpdated")
+            .expect("ws channel closed");
+
+        match msg {
+            mesh_protocol::ws::WsServerMessage::KbUpdated { reason } => {
+                assert_eq!(reason, "kb_indexed");
+            }
+            other => panic!("unexpected ws message: {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -99,6 +99,8 @@ pub struct DaemonState {
     pub last_mount_browse_ms: Arc<std::sync::atomic::AtomicI64>,
     /// 手机扫码额外开放的本机盘符/根目录授权列表
     pub mobile_qr_access: Arc<RwLock<MobileQrAccessConfig>>,
+    /// Daemon 主 Tokio 运行时句柄，供纯 OS 后台线程安全派发异步任务
+    pub runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 /// 前台挂载目录浏览作用域守卫：进入浏览时置位，退出时自动释放并刷新冷却时间戳
@@ -243,6 +245,7 @@ impl DaemonState {
                 active_mount_browses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 last_mount_browse_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
                 mobile_qr_access: Arc::new(RwLock::new(MobileQrAccessConfig::default())),
+                runtime_handle: tokio::runtime::Handle::try_current().ok(),
             },
             ws_receiver,
         )

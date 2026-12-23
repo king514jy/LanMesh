@@ -1869,50 +1869,71 @@ pub async fn add_share(
             .name("mesh-share-init".to_string())
             .spawn(move || {
                 mesh_core::set_current_thread_priority_below_normal();
-                state_bg.set_active_task(Some(ActiveTaskInfo {
-                    task_id: "dir_scan".to_string(),
-                    title: format!("正在扫描目录: {}", dir_name_clone),
-                    progress: 0.0,
-                    completed: 0,
-                    total: 0,
-                    status: "running".to_string(),
-                    updated_at: chrono::Utc::now().timestamp_millis(),
-                }));
+                let state_for_panic = state_bg.clone();
+                let dir_for_panic = dir_name_clone.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    state_bg.set_active_task(Some(ActiveTaskInfo {
+                        task_id: "dir_scan".to_string(),
+                        title: format!("正在扫描目录: {}", dir_name_clone),
+                        progress: 0.0,
+                        completed: 0,
+                        total: 0,
+                        status: "running".to_string(),
+                        updated_at: chrono::Utc::now().timestamp_millis(),
+                    }));
 
-                let scanned = DirectoryScanner::scan_and_index(&path_clone, &content_conn_ref).unwrap_or(0);
-                {
-                    let guard = content_conn_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(cnt) = MeshDatabase::count_files(&guard) {
-                        state_bg
-                            .indexed_files_cache
-                            .store(cnt, std::sync::atomic::Ordering::Relaxed);
+                    let scanned = DirectoryScanner::scan_and_index(&path_clone, &content_conn_ref).unwrap_or(0);
+                    {
+                        let guard = content_conn_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(cnt) = MeshDatabase::count_files(&guard) {
+                            state_bg
+                                .indexed_files_cache
+                                .store(cnt, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                }
 
-                state_bg.set_active_task(Some(ActiveTaskInfo {
-                    task_id: "dir_scan".to_string(),
-                    title: format!("正在入队深度解析与缩略图: {}", dir_name_clone),
-                    progress: 0.5,
-                    completed: scanned,
-                    total: scanned,
-                    status: "running".to_string(),
-                    updated_at: chrono::Utc::now().timestamp_millis(),
+                    state_bg.set_active_task(Some(ActiveTaskInfo {
+                        task_id: "dir_scan".to_string(),
+                        title: format!("正在入队深度解析与缩略图: {}", dir_name_clone),
+                        progress: 0.5,
+                        completed: scanned,
+                        total: scanned,
+                        status: "running".to_string(),
+                        updated_at: chrono::Utc::now().timestamp_millis(),
+                    }));
+
+                    let _ = tg_ref.process_pending_thumbnails(&state_bg.content_read_conn);
+                    if let Some(kb) = kb_ref {
+                        kb.enqueue_directory(std::path::Path::new(&path_clone));
+                    }
+
+                    state_bg.set_active_task(Some(ActiveTaskInfo {
+                        task_id: "dir_scan".to_string(),
+                        title: format!("目录扫描完成: {}（{} 个文件）", dir_name_clone, scanned),
+                        progress: 1.0,
+                        completed: scanned,
+                        total: scanned,
+                        status: "completed".to_string(),
+                        updated_at: chrono::Utc::now().timestamp_millis(),
+                    }));
                 }));
 
-                let _ = tg_ref.process_pending_thumbnails(&content_conn_ref);
-                if let Some(kb) = kb_ref {
-                    kb.enqueue_directory(std::path::Path::new(&path_clone));
+                if let Err(panic_err) = res {
+                    tracing::error!(
+                        "mesh-share-init panicked while initializing {}: {:?}",
+                        dir_for_panic,
+                        panic_err
+                    );
+                    state_for_panic.set_active_task(Some(ActiveTaskInfo {
+                        task_id: "dir_scan".to_string(),
+                        title: format!("目录扫描异常中断: {}", dir_for_panic),
+                        progress: 1.0,
+                        completed: 0,
+                        total: 0,
+                        status: "failed".to_string(),
+                        updated_at: chrono::Utc::now().timestamp_millis(),
+                    }));
                 }
-
-                state_bg.set_active_task(Some(ActiveTaskInfo {
-                    task_id: "dir_scan".to_string(),
-                    title: format!("目录扫描完成: {}（{} 个文件）", dir_name_clone, scanned),
-                    progress: 1.0,
-                    completed: scanned,
-                    total: scanned,
-                    status: "completed".to_string(),
-                    updated_at: chrono::Utc::now().timestamp_millis(),
-                }));
             });
     }
     Json(ApiResponse::ok(true))
