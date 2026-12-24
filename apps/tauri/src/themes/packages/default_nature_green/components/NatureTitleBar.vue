@@ -1,7 +1,7 @@
 <template>
   <header
     data-tauri-drag-region
-    class="nature-title-bar z-30 flex h-12 shrink-0 select-none items-center justify-between px-4"
+    class="nature-title-bar z-30 flex h-14 pt-2 shrink-0 select-none items-center justify-between px-4"
   >
     <!-- 左侧：品牌 Logo 与名称 (不显示主题名称) -->
     <div class="flex items-center space-x-2.5 pointer-events-none">

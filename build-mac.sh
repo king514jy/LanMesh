@@ -34,6 +34,16 @@ trap 'on_error $? $LINENO' ERR
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+# Default entry: running `./build-mac.sh` with no arguments executes the full
+# Apple Silicon (arm64) lite pipeline (build -> sign -> pack & notarize -> verify).
+if [ $# -eq 0 ] && [ "${LANMESH_INTERNAL_STEP3:-0}" != "1" ]; then
+    LANMESH_INTERNAL_STEP3=1 LANMESH_ARCH=arm64 LANMESH_EDITION=lite bash "$ROOT_DIR/build_mac/step3_build_app.sh"
+    LANMESH_ARCH=arm64 LANMESH_EDITION=lite bash "$ROOT_DIR/build_mac/step4_sign_app.sh"
+    LANMESH_ARCH=arm64 LANMESH_EDITION=lite bash "$ROOT_DIR/build_mac/step5_pack_and_notarize.sh"
+    LANMESH_ARCH=arm64 LANMESH_EDITION=lite bash "$ROOT_DIR/build_mac/step6_verify.sh"
+    exit 0
+fi
+
 EDITION="${LANMESH_EDITION:-lite}"
 ARCH_RAW="${LANMESH_ARCH:-$(uname -m || echo arm64)}"
 SKIP_CERT_CHECK="${LANMESH_SKIP_CERT_CHECK:-0}"

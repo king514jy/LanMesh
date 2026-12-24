@@ -868,6 +868,40 @@ pub async fn run_daemon(
             let mut has_unreachable_known_peers = false;
             let mut any_online_peer = false;
 
+            let local_v4_count = local_candidates
+                .iter()
+                .filter(|ip| !ip.contains(':') && mesh_core::NetworkResolver::is_routable_http_ip(ip))
+                .count();
+            let wired_bound_client = if local_v4_count > 1 {
+                local_ip
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(|ip| ip.is_ipv4())
+                    .and_then(|v4| {
+                        reqwest::Client::builder()
+                            .no_proxy()
+                            .pool_max_idle_per_host(0)
+                            .local_address(Some(v4))
+                            .connect_timeout(std::time::Duration::from_millis(800))
+                            .timeout(std::time::Duration::from_millis(1800))
+                            .build()
+                            .ok()
+                    })
+            } else {
+                None
+            };
+
+            let format_reqwest_err = |e: &reqwest::Error| -> String {
+                use std::error::Error as _;
+                let mut msg = e.to_string();
+                let mut src = e.source();
+                while let Some(s) = src {
+                    msg.push_str(&format!(" | caused by: {}", s));
+                    src = s.source();
+                }
+                msg
+            };
+
             for mut peer in peers {
                 let is_self = peer.node_id == local_id
                     || (!local_mac.is_empty() && local_mac != "00:00:00:00:00:00" && peer.mac_address == local_mac && peer.port == local_port)
@@ -936,7 +970,13 @@ pub async fn run_daemon(
                         probe_ip.clone()
                     };
                     let url = format!("http://{}:{}{}", host_str, peer.port, probe_endpoint);
-                    match client.get(&url).send().await {
+                    let mut attempt = client.get(&url).send().await;
+                    if attempt.is_err() && !probe_ip.contains(':') {
+                        if let Some(ref bound_client) = wired_bound_client {
+                            attempt = bound_client.get(&url).send().await;
+                        }
+                    }
+                    match attempt {
                         Ok(resp) if resp.status().is_success() => {
                             if needs_full_sync {
                                 if let Ok(api_res) = resp.json::<mesh_protocol::rest::ApiResponse<mesh_protocol::capability::NodeInfo>>().await {
@@ -966,7 +1006,7 @@ pub async fn run_daemon(
                         }
                         Err(e) => {
                             if first_probe_error.is_none() {
-                                first_probe_error = Some(format!("{} -> {}", url, e));
+                                first_probe_error = Some(format!("{} -> {}", url, format_reqwest_err(&e)));
                             }
                         }
                     }

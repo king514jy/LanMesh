@@ -1,4 +1,13 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacIfKind {
+    Wired,
+    Wifi,
+    Virtual,
+    Unknown,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedNetwork {
@@ -106,27 +115,153 @@ impl NetworkResolver {
         }
     }
 
+    /// Parses `networksetup -listallhardwareports` output into a map from BSD device name (e.g. `en0`, `en7`)
+    /// to its hardware interface kind.
+    pub fn parse_macos_hardware_ports(output: &str) -> HashMap<String, MacIfKind> {
+        let mut map = HashMap::new();
+        let mut current_port: Option<String> = None;
+
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if let Some(port) = line.strip_prefix("Hardware Port:") {
+                current_port = Some(port.trim().to_string());
+            } else if let Some(dev) = line.strip_prefix("Device:") {
+                let dev_name = dev.trim();
+                if !dev_name.is_empty() {
+                    let kind = match current_port.as_deref() {
+                        Some(p) => {
+                            let lower = p.to_lowercase();
+                            if lower.contains("bridge") || lower.contains("bluetooth") {
+                                MacIfKind::Virtual
+                            } else if lower.contains("wi-fi")
+                                || lower.contains("wifi")
+                                || lower.contains("airport")
+                            {
+                                MacIfKind::Wifi
+                            } else if lower.contains("ethernet")
+                                || lower.contains("lan")
+                                || lower.contains("10/100")
+                                || lower.contains("2.5g")
+                                || lower.contains("5g")
+                                || lower.contains("10g")
+                                || lower.contains("usb")
+                                || lower.contains("thunderbolt")
+                            {
+                                MacIfKind::Wired
+                            } else {
+                                MacIfKind::Unknown
+                            }
+                        }
+                        None => MacIfKind::Unknown,
+                    };
+                    map.insert(dev_name.to_string(), kind);
+                }
+                current_port = None;
+            }
+        }
+
+        map
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_macos_hardware_ports() -> HashMap<String, MacIfKind> {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        static CACHE: OnceLock<Mutex<Option<(Instant, HashMap<String, MacIfKind>)>>> =
+            OnceLock::new();
+        let cell = CACHE.get_or_init(|| Mutex::new(None));
+
+        if let Ok(guard) = cell.lock() {
+            if let Some((ts, ref map)) = *guard {
+                if ts.elapsed() < Duration::from_secs(30) {
+                    return map.clone();
+                }
+            }
+        }
+
+        let map = std::process::Command::new("networksetup")
+            .arg("-listallhardwareports")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                Self::parse_macos_hardware_ports(&text)
+            })
+            .unwrap_or_default();
+
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some((Instant::now(), map.clone()));
+        }
+        map
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn get_macos_hardware_ports() -> HashMap<String, MacIfKind> {
+        HashMap::new()
+    }
+
     /// Calculates a priority score for an interface + IP combination.
-    /// Higher score = more likely to be a genuine physical LAN endpoint.
+    /// Higher score = more likely to be a genuine physical LAN endpoint, with wired Ethernet preferred over Wi-Fi.
     pub fn score_candidate(name: &str, ip: &IpAddr) -> i32 {
+        let mac_kind = if name.is_empty() {
+            None
+        } else {
+            Self::get_macos_hardware_ports().get(name).copied()
+        };
+        Self::score_candidate_with_hints(name, ip, mac_kind)
+    }
+
+    /// Scores an interface + IP using an optional macOS hardware-port classification hint.
+    pub fn score_candidate_with_hints(
+        name: &str,
+        ip: &IpAddr,
+        mac_kind: Option<MacIfKind>,
+    ) -> i32 {
         let mut score = 0;
 
-        let is_virtual = Self::is_virtual_interface(name);
+        let is_virtual = Self::is_virtual_interface(name) || mac_kind == Some(MacIfKind::Virtual);
         if is_virtual {
             score -= 500;
         }
 
-        let lower = name.to_lowercase();
-        if lower.contains("以太网")
-            || lower.contains("ethernet")
-            || lower.contains("wlan")
-            || lower.contains("wi-fi")
-            || lower.contains("wifi")
-            || lower.contains("eth")
-            || lower.contains("en0")
-            || lower.contains("wlan0")
-        {
-            score += 50;
+        if !is_virtual {
+            match mac_kind {
+                Some(MacIfKind::Wired) => {
+                    score += 80;
+                }
+                Some(MacIfKind::Wifi) => {
+                    score += 40;
+                }
+                _ => {
+                    let lower = name.to_lowercase();
+                    if lower.contains("以太网")
+                        || lower.contains("ethernet")
+                        || lower.contains("本地连接")
+                        || lower.contains("local area connection")
+                        || lower.starts_with("eth")
+                        || lower.starts_with("enp")
+                        || lower.starts_with("eno")
+                        || lower.starts_with("ens")
+                    {
+                        score += 80;
+                    } else if lower.contains("wlan")
+                        || lower.contains("wi-fi")
+                        || lower.contains("wifi")
+                        || lower.contains("无线")
+                        || lower.starts_with("wlp")
+                        || lower.starts_with("wlo")
+                    {
+                        score += 40;
+                    } else if lower == "en0" {
+                        // On Apple Silicon / modern MacBooks without external hardware-port hints, en0 is typically Wi-Fi.
+                        score += 45;
+                    } else if lower.starts_with("en") && lower[2..].chars().all(|c| c.is_ascii_digit()) {
+                        score += 50;
+                    }
+                }
+            }
         }
 
         match ip {
@@ -419,5 +554,60 @@ mod tests {
         assert_ne!(res.primary_ip, "127.0.0.1");
         assert!(!res.physical_mac.is_empty());
         assert_ne!(res.physical_mac, "00:00:00:00:00:00");
+    }
+
+    #[test]
+    fn test_wired_preferred_over_wifi() {
+        let ip_wired: IpAddr = "192.168.1.15".parse().unwrap();
+        let ip_wifi: IpAddr = "192.168.1.4".parse().unwrap();
+
+        assert!(
+            NetworkResolver::score_candidate_with_hints("以太网", &ip_wired, None)
+                > NetworkResolver::score_candidate_with_hints("WLAN", &ip_wifi, None)
+        );
+        assert!(
+            NetworkResolver::score_candidate_with_hints("Ethernet", &ip_wired, None)
+                > NetworkResolver::score_candidate_with_hints("Wi-Fi", &ip_wifi, None)
+        );
+        assert!(
+            NetworkResolver::score_candidate_with_hints("eth0", &ip_wired, None)
+                > NetworkResolver::score_candidate_with_hints("wlan0", &ip_wifi, None)
+        );
+    }
+
+    #[test]
+    fn test_macos_hardware_ports_wired_priority() {
+        let sample = "\
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 1c:f6:4c:5e:7e:6e
+
+Hardware Port: USB 10/100/1000 LAN
+Device: en7
+Ethernet Address: 00:e0:4c:68:01:23
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: 36:7f:29:11:22:33
+";
+        let map = NetworkResolver::parse_macos_hardware_ports(sample);
+        assert_eq!(map.get("en0").copied(), Some(MacIfKind::Wifi));
+        assert_eq!(map.get("en7").copied(), Some(MacIfKind::Wired));
+        assert_eq!(map.get("bridge0").copied(), Some(MacIfKind::Virtual));
+
+        let wired_ip: IpAddr = "192.168.1.15".parse().unwrap();
+        let wifi_ip: IpAddr = "192.168.1.4".parse().unwrap();
+        let wired_score =
+            NetworkResolver::score_candidate_with_hints("en7", &wired_ip, map.get("en7").copied());
+        let wifi_score =
+            NetworkResolver::score_candidate_with_hints("en0", &wifi_ip, map.get("en0").copied());
+        let bridge_score = NetworkResolver::score_candidate_with_hints(
+            "bridge0",
+            &wired_ip,
+            map.get("bridge0").copied(),
+        );
+
+        assert!(wired_score > wifi_score);
+        assert!(bridge_score < 0);
     }
 }
