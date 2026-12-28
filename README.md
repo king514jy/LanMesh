@@ -2,12 +2,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Connect your Windows and Mac computers on the same Wi-Fi or LAN into one seamless workspace.**  
-No NAS required, and no uploading personal files to the cloud — transfer files at full LAN speed, sync your clipboard, browse folders on another computer, organize photos/movies/music, search documents with AI, and take screenshots or screen recordings, all 100% locally on your own hardware.
+**Connect your Windows and Mac computers on the same Wi-Fi or LAN into one seamless workspace — with deep integration for Tencent WorkBuddy.**  
+No NAS required, and no uploading personal files to the cloud — transfer files at full LAN speed, sync your clipboard, browse folders on another computer, organize photos/movies/music, and take screenshots or screen recordings, or connect **Tencent WorkBuddy** in one click so AI can search, read, and organize files across all your devices locally.
 
 ---
 
-## 🎯 What Can You Do With It?
+## 🎯 Core LAN Features
 
 - **⚡ Fast Cross-Device File Transfer & Clipboard Sync**
   - Ditch USB drives and messaging apps for sending files to yourself. Devices on the same network find each other automatically — just drag and drop to transfer at full LAN speed.
@@ -17,13 +17,30 @@ No NAS required, and no uploading personal files to the cloud — transfer files
 - **🖼️ Personal Photo, Movie & Music Hub**
   - View your photos in masonry or map layouts, browse movies on a poster wall, and play lossless music.
   - Includes offline text-in-image search (find screenshots or photos by the words inside them) and optional offline face grouping.
-- **🧠 Private Local AI Knowledge Base**
-  - Search across all your documents across devices and get AI summaries (using local or cloud models) while keeping your sensitive files inside your own network.
+- **🧠 Local Full-Text Document Search & Knowledge Base**
+  - Index and search across your documents on all connected devices; pair with **WorkBuddy** below for deep AI summarization and automated organization.
 - **🔍 Opt-In Fast Local File Search**
   - Manually pick which drives to index in Settings to search local filenames in an instant — disabled by default so it won't scan your disks unless you want it to.
 - **✂️ Handy Built-In Tools & Idle Compute Sharing**
   - Comes with a built-in screenshot & screen recorder and switchable UI themes.
   - Laptops can optionally offload heavy tasks to an idle desktop on the same network — as soon as someone starts using that desktop, LanMesh automatically pauses and yields.
+
+---
+
+## 🤖 Deep Integration with Tencent WorkBuddy (AI Hub for All Your Devices & Local Tools)
+
+Alongside LAN collaboration, LanMesh provides built-in deep integration for **Tencent WorkBuddy**. Just go to **Settings → AI & Assistant Settings → Connect WorkBuddy** (or enable the official **"LanMesh Whole-Home File Assistant"** in the WorkBuddy marketplace) to give your AI assistant direct access to:
+
+- **🔍 Whole-Home File Search & Deep Reading for Large Docs**
+  - No more manually uploading files one by one into chat. Simply ask WorkBuddy in plain language to find documents, PDFs, Excel sheets, photos, or videos across any of your computers — even huge multi-page files can be navigated by outline and summarized cleanly.
+- **🗂️ Automated Media & Document Organization**
+  - Let WorkBuddy batch-review documents, photos, and videos to organize scattered folders into a clean, structured knowledge library.
+- **🧩 Natural-Language Control of LanMesh Native Plugins**
+  - Connect LanMesh once and any official plugins you install (such as **LanMesh Image Editor** or screenshot tools) become available to WorkBuddy automatically. Ask AI to process files using your local tools — it always saves safe copies without overwriting your originals.
+- **🖥️ Auto-Discovery of Local Ollama Models on Your LAN**
+  - Have a local Ollama setup running on a desktop at home or in the office? WorkBuddy can automatically discover and use it through LanMesh for free, keeping confidential files 100% inside your local network.
+- **🛡️ Full Permission & Privacy Control**
+  - Choose exactly which folders AI is allowed to read with per-folder toggles, and approve any first-time local tool or plugin access via an explicit desktop confirmation prompt.
 
 ---
 
