@@ -208,7 +208,7 @@ impl MountCrawlWorker {
         };
 
         let mount = match mount_opt {
-            Some(m) if m.is_enabled && m.status != "offline" && m.status != "auth_expired" => m,
+            Some(m) if m.is_enabled && m.allow_index_search && m.status != "offline" && m.status != "auth_expired" => m,
             _ => return,
         };
 

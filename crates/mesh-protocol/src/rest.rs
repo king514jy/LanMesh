@@ -812,6 +812,10 @@ pub struct StorageMountDto {
     pub extra_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_mac: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_index_search: bool,
+    #[serde(default = "default_true")]
+    pub allow_mcp_read: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -826,6 +830,8 @@ pub struct CreateMountRequest {
     pub is_readonly: Option<bool>,
     pub bind_interface: Option<String>,
     pub extra_json: Option<String>,
+    pub allow_index_search: Option<bool>,
+    pub allow_mcp_read: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,6 +846,8 @@ pub struct UpdateMountRequest {
     pub is_enabled: Option<bool>,
     pub bind_interface: Option<String>,
     pub extra_json: Option<String>,
+    pub allow_index_search: Option<bool>,
+    pub allow_mcp_read: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

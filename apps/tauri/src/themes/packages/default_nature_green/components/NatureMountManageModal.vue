@@ -666,6 +666,24 @@
           </label>
         </div>
 
+        <!-- 索引搜索与 MCP 读取权限设置 -->
+        <div v-if="!isReauthMode" class="p-3 rounded-xl bg-slate-50/80 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="flex items-start space-x-2.5 cursor-pointer select-none">
+            <input type="checkbox" v-model="form.allow_index_search" class="accent-primary w-4 h-4 mt-0.5 shrink-0" />
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('mountModal.allowIndexSearchLabel') }}</span>
+              <span class="block text-[11px] text-slate-400 leading-snug mt-0.5">{{ t('mountModal.allowIndexSearchHint') }}</span>
+            </span>
+          </label>
+          <label class="flex items-start space-x-2.5 cursor-pointer select-none">
+            <input type="checkbox" v-model="form.allow_mcp_read" class="accent-primary w-4 h-4 mt-0.5 shrink-0" />
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('mountModal.allowMcpReadLabel') }}</span>
+              <span class="block text-[11px] text-slate-400 leading-snug mt-0.5">{{ t('mountModal.allowMcpReadHint') }}</span>
+            </span>
+          </label>
+        </div>
+
         <div class="pt-2 flex justify-end space-x-2.5">
           <Button
             size="small"
@@ -776,9 +794,23 @@
             </div>
           </div>
 
-          <div class="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-200/50 dark:border-slate-700/50">
-            <div class="font-mono truncate max-w-[420px]" :title="`${mount.endpoint_url}${mount.root_path}`">
-              {{ mount.endpoint_url }}{{ mount.root_path }}
+          <div class="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-200/50 dark:border-slate-700/50 gap-2">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1">
+              <span class="font-mono truncate max-w-[260px]" :title="`${mount.endpoint_url}${mount.root_path}`">
+                {{ mount.endpoint_url }}{{ mount.root_path }}
+              </span>
+              <span
+                v-if="mount.allow_index_search !== false"
+                class="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium shrink-0"
+              >
+                {{ t('mountModal.badgeIndexSearch') }}
+              </span>
+              <span
+                v-if="mount.allow_mcp_read"
+                class="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[10px] font-medium shrink-0"
+              >
+                {{ t('mountModal.badgeMcpRead') }}
+              </span>
             </div>
 
             <Button
@@ -874,6 +906,8 @@ const form = reactive<CreateMountRequest>({
   is_readonly: false,
   bind_interface: "auto",
   extra_json: "",
+  allow_index_search: true,
+  allow_mcp_read: true,
 });
 
 // TreeSelect 目录树状态
@@ -950,6 +984,10 @@ function onProtocolChange() {
   aliyunAuthData.value = null;
   aliyunAuthResult.value = null;
   aliyunAuthStatus.value = "idle";
+  if (!isEditMode.value) {
+    form.allow_index_search = true;
+    form.allow_mcp_read = form.protocol === "webdav";
+  }
   if (form.protocol === "baidu") {
     form.endpoint_url = "https://pan.baidu.com";
     form.root_path = "/";
@@ -1540,6 +1578,8 @@ function openEditModal(mount: StorageMountDto) {
   form.is_readonly = mount.is_readonly;
   form.bind_interface = mount.bind_interface || "auto";
   form.extra_json = mount.extra_json || "";
+  form.allow_index_search = mount.allow_index_search ?? true;
+  form.allow_mcp_read = mount.allow_mcp_read ?? false;
 }
 
 function cancelEditOrAdd() {
@@ -1589,6 +1629,8 @@ async function handleAddOrUpdateMount() {
         username: form.username?.trim() || undefined,
         password: form.password?.trim() || undefined,
         is_readonly: form.is_readonly,
+        allow_index_search: form.allow_index_search,
+        allow_mcp_read: form.allow_mcp_read,
       });
 
       if (res.success && res.data) {
@@ -1711,6 +1753,8 @@ async function handleAddOrUpdateMount() {
       is_readonly: form.is_readonly,
       bind_interface: "auto",
       extra_json: form.extra_json,
+      allow_index_search: form.allow_index_search,
+      allow_mcp_read: form.allow_mcp_read,
     });
 
     if (res.success && res.data) {

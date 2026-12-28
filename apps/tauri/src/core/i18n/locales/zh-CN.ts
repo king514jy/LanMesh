@@ -237,7 +237,7 @@ export default {
   settings: {
     title: "系统设置",
     tabGeneral: "常规",
-    tabLocalSearch: "本地搜索",
+    tabLocalSearch: "索引与搜索",
     tabMedia: "媒体与相册",
     tabShortcuts: "快捷键",
     tabPlugins: "插件",

@@ -786,9 +786,26 @@ fn tool_list_devices(state: &DaemonState) -> Result<Value, String> {
         let cfg = state.config.lock().unwrap();
         cfg.to_node_info()
     };
-    let local_shares = {
+    let (local_shares, mcp_mounts) = {
         let conn = state.core_read_conn.lock().unwrap();
-        MeshDatabase::get_shared_directories(&conn).unwrap_or_default()
+        let shares = MeshDatabase::get_shared_directories(&conn).unwrap_or_default();
+        let mounts: Vec<Value> = MeshDatabase::list_storage_mounts(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.is_enabled && m.allow_mcp_read)
+            .map(|m| {
+                json!({
+                    "mount_id": m.mount_id,
+                    "name": m.name,
+                    "protocol": m.protocol,
+                    "root_path": m.root_path,
+                    "status": m.status,
+                    "allow_index_search": m.allow_index_search,
+                    "allow_mcp_read": m.allow_mcp_read,
+                })
+            })
+            .collect();
+        (shares, mounts)
     };
     let peers = state.peers.get_peers();
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -808,6 +825,7 @@ fn tool_list_devices(state: &DaemonState) -> Result<Value, String> {
                 .unwrap_or_else(|| s.clone());
             json!({ "name": name, "path": s })
         }).collect::<Vec<_>>(),
+        "storage_mounts": mcp_mounts,
     })];
 
     for p in peers {
@@ -836,9 +854,24 @@ fn tool_browse_dir(state: &DaemonState, args: &Value) -> Result<Value, String> {
     let path_opt = args.get("path").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
 
     if path_opt.is_none() {
-        let shares = {
+        let (shares, mcp_mounts) = {
             let conn = state.core_read_conn.lock().unwrap();
-            MeshDatabase::get_shared_directories(&conn).unwrap_or_default()
+            let shares = MeshDatabase::get_shared_directories(&conn).unwrap_or_default();
+            let mounts: Vec<Value> = MeshDatabase::list_storage_mounts(&conn)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.is_enabled && m.allow_mcp_read)
+                .map(|m| {
+                    json!({
+                        "mount_id": m.mount_id,
+                        "name": m.name,
+                        "protocol": m.protocol,
+                        "root_path": m.root_path,
+                        "status": m.status,
+                    })
+                })
+                .collect();
+            (shares, mounts)
         };
         return Ok(json!({
             "level": "roots",
@@ -852,7 +885,8 @@ fn tool_browse_dir(state: &DaemonState, args: &Value) -> Result<Value, String> {
                     "path": s,
                     "is_writable": false
                 })
-            }).collect::<Vec<_>>()
+            }).collect::<Vec<_>>(),
+            "storage_mounts": mcp_mounts
         }));
     }
 
@@ -2336,6 +2370,18 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
 
     // Phase A.5：若指定了远程挂载 mount_id（WebDAV / 百度网盘 / 阿里云盘），直接从 mounted_files 派发未整理媒体工单
     if let Some(ref target_mount_id) = mount_id_opt {
+        let target_mount_ok = {
+            let conn = state.read_conn.lock().unwrap();
+            MeshDatabase::get_storage_mount(&conn, target_mount_id)
+                .ok()
+                .flatten()
+                .map(|m| m.is_enabled && m.allow_mcp_read)
+                .unwrap_or(false)
+        };
+        if !target_mount_ok {
+            return Err("该外部挂载点未开启 MCP 读取权限，请在 LanMesh 设置 -> 索引与搜索 中开启「允许 MCP / AI 读取」".to_string());
+        }
+
         let existing_cards: std::collections::HashSet<String> = {
             let conn = state.content_read_conn.lock().unwrap();
             let mut set = std::collections::HashSet::new();
@@ -2451,11 +2497,12 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
         organized_count,
         skipped_count,
         remaining_count,
-        images_remaining,
-        videos_remaining,
+        mut images_remaining,
+        mut videos_remaining,
         raw_docs,
         raw_media,
         existing_topics,
+        existing_card_hashes,
     ) = {
         let conn = state.content_read_conn.lock().unwrap();
         let total_indexed: i64 = conn
@@ -2542,6 +2589,17 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
 
         let topics = MeshDatabase::list_topics(&conn).unwrap_or_default();
 
+        let mut existing_card_hashes = std::collections::HashSet::new();
+        if want_images || want_videos {
+            if let Ok(mut stmt) = conn.prepare("SELECT file_hash FROM kb_document_cards") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for h in rows.flatten() {
+                        existing_card_hashes.insert(h);
+                    }
+                }
+            }
+        }
+
         (
             total_indexed,
             organized_count,
@@ -2552,8 +2610,76 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             raw_docs,
             raw_media,
             topics,
+            existing_card_hashes,
         )
     };
+
+    // 同时统计并补充开启了「允许 MCP / AI 读取」的远程挂载（WebDAV / 网盘）中的未整理媒体
+    let mut mounted_media_candidates: Vec<(String, String, String, String, String, String, String, i64, i64)> = Vec::new();
+    if (want_images || want_videos) && dir_prefix.is_none() {
+        let core_conn = state.core_read_conn.lock().unwrap();
+        let mount_mime_cond = match (want_images, want_videos) {
+            (true, true) => "(mf.mime_type LIKE 'image/%' AND mf.file_size >= 15360) OR (mf.mime_type LIKE 'video/%' AND mf.file_size > 0)",
+            (true, false) => "mf.mime_type LIKE 'image/%' AND mf.file_size >= 15360",
+            (false, true) => "mf.mime_type LIKE 'video/%' AND mf.file_size > 0",
+            (false, false) => "1 = 0",
+        };
+        let count_sql = r#"
+            SELECT mf.virtual_hash, mf.mime_type
+            FROM mounted_files mf
+            JOIN storage_mounts sm ON mf.mount_id = sm.mount_id
+            WHERE sm.is_enabled = 1 AND sm.allow_mcp_read = 1 AND mf.is_dir = 0
+              AND ((mf.mime_type LIKE 'image/%' AND mf.file_size >= 15360) OR (mf.mime_type LIKE 'video/%' AND mf.file_size > 0))
+        "#;
+        if let Ok(mut stmt) = core_conn.prepare(count_sql) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (vh, mime) in rows.flatten() {
+                    if !existing_card_hashes.contains(&vh) {
+                        if mime.starts_with("video/") {
+                            videos_remaining += 1;
+                        } else if mime.starts_with("image/") {
+                            images_remaining += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mount_sql = format!(
+            r#"
+            SELECT mf.virtual_hash, mf.mount_id, sm.name, sm.protocol, mf.file_name, mf.relative_path, mf.mime_type, mf.file_size, mf.modified_at
+            FROM mounted_files mf
+            JOIN storage_mounts sm ON mf.mount_id = sm.mount_id
+            WHERE sm.is_enabled = 1 AND sm.allow_mcp_read = 1 AND mf.is_dir = 0
+              AND ({})
+              AND (?1 IS NULL OR LOWER(REPLACE(mf.relative_path, '\', '/')) LIKE ?1)
+            ORDER BY mf.modified_at DESC
+            LIMIT 200
+            "#,
+            mount_mime_cond
+        );
+        if let Ok(mut stmt) = core_conn.prepare(&mount_sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![path_filter_sql_like], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if !existing_card_hashes.contains(&row.0) {
+                        mounted_media_candidates.push(row);
+                    }
+                }
+            }
+        };
+    }
 
     let doc_hashes: Vec<String> = raw_docs.iter().map(|r| r.0.clone()).collect();
     let meta_map = lookup_file_meta_map(state, &doc_hashes);
@@ -2626,6 +2752,37 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             "format": mtype,
             "mime_type": mime_type,
             "path": path,
+            "size_bytes": size_bytes,
+            "modified_at": modified_at,
+            "modified_at_iso": format_timestamp_iso(modified_at),
+            "taken_at_display": taken_at_display,
+        }));
+    }
+
+    for (vhash, mid, mname, proto, file_name, rel_path, mime_type, size_bytes, modified_at) in mounted_media_candidates {
+        if items.len() >= batch_size {
+            break;
+        }
+        if is_noisy_media_path(&rel_path) {
+            continue;
+        }
+        let mtype = if mime_type.starts_with("video/") { "video" } else { "image" };
+        let taken_at_display = mesh_core::resolve_real_taken_date(
+            std::path::Path::new(&rel_path),
+            None,
+            modified_at,
+        );
+        items.push(json!({
+            "file_hash": vhash,
+            "source": "mount",
+            "mount_id": mid,
+            "mount_name": mname,
+            "protocol": proto,
+            "media_type": mtype,
+            "title": file_name,
+            "format": mtype,
+            "mime_type": mime_type,
+            "path": rel_path,
             "size_bytes": size_bytes,
             "modified_at": modified_at,
             "modified_at_iso": format_timestamp_iso(modified_at),
@@ -2866,6 +3023,13 @@ async fn tool_prepare_media_visual(state: Arc<DaemonState>, args: &Value) -> Res
             MeshDatabase::get_storage_mount(&conn, &mounted.mount_id).ok().flatten()
         }
         .ok_or_else(|| format!("未找到远程挂载配置: {}", mounted.mount_id))?;
+
+        if !mount.is_enabled || !mount.allow_mcp_read {
+            return Err(format!(
+                "远程挂载 '{}' 未开启 MCP 读取权限，请在 LanMesh「设置 -> 索引与搜索」中开启后再试。",
+                mount.name
+            ));
+        }
 
         let is_video = mounted.mime_type.starts_with("video/");
         let norm_rel = mesh_core::normalize_mounted_path(&mounted.relative_path);
@@ -3894,7 +4058,7 @@ author: "LanMesh"
 # LanMesh 跨设备知识库深读技能
 
 ## 核心工作流 (SOP)
-1. **确认范围并精准检索**：先调用 `lanmesh_list_devices` 确认局域网在线设备，再调用 `lanmesh_search_kb`（全屋检索传 `device_id: "all"`）定位候选文档的 `file_hash`、原文证据段落 `evidence_passages` 与 `preview_gallery_url`。
+1. **确认范围并精准检索**：先调用 `lanmesh_list_devices` 确认局域网在线设备及已开启 MCP 读取的 WebDAV / 网盘挂载点，再调用 `lanmesh_search_kb`（全屋检索传 `device_id: "all"`）定位候选文档的 `file_hash`、原文证据段落 `evidence_passages` 与 `preview_gallery_url`。
 2. **优先复用已沉淀卡片**：命中长文档时，先调用 `lanmesh_get_kb_card`，若已有总结卡片或证据已够用，直接作答。
 3. **先看地图再跳读大文件（严禁盲目全量拉取）**：
    - 调用 `lanmesh_inspect_doc` 获取文档大纲、每节对应的 `chunk_start..chunk_end`、Excel Sheet 表头和 `reading_hint`。
@@ -3922,7 +4086,7 @@ author: "LanMesh"
 2. 将文件划分为三类：**重要资料**（方案、合同、规范、财报、重要笔记）、**常规参考**（会议记录、日常素材）、**临时/可忽略噪音**（构建产物、依赖锁文件、临时副本），输出清晰的整理建议表。
 
 ## 场景 B：全媒体批量整理建库
-1. 严格遵守单批上限（图片 <= 8 张、视频 <= 5 个、文档 <= 15 份），调用 `lanmesh_next_organize_batch` 领取工单，跳过源码与配置噪音。
+1. 严格遵守单批上限（图片 <= 8 张、视频 <= 5 个、文档 <= 15 份），调用 `lanmesh_next_organize_batch` 领取工单（已开启「允许 MCP / AI 读取」的 WebDAV / 网盘照片视频会自动纳入派发，也可通过 `mount_id` 指定挂载点），跳过源码与配置噪音。
 2. 文档走 `lanmesh_inspect_doc` + `lanmesh_read_chunk`；图片与视频先调 `lanmesh_prepare_media_visual` 获取轻量图或故事板后看图总结，再用 `lanmesh_submit_organize_result` 批量提交。
 3. 整理结束后按需调用 `lanmesh_reorganize_topics`（`inspect` -> `inspect_topic` -> `apply`）归并为 <= 3 级的清晰目录树。
 "#;

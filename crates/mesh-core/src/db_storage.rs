@@ -59,7 +59,9 @@ impl MeshDatabase {
                 created_at           INTEGER NOT NULL,
                 updated_at           INTEGER NOT NULL,
                 extra_json           TEXT,
-                server_mac           TEXT
+                server_mac           TEXT,
+                allow_index_search   INTEGER NOT NULL DEFAULT 1,
+                allow_mcp_read       INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE INDEX IF NOT EXISTS idx_mounts_status ON storage_mounts(is_enabled, status);
@@ -98,9 +100,11 @@ impl MeshDatabase {
             "#,
         )?;
 
-        // 渐进兼容旧数据库，为 storage_mounts 添加 extra_json 与 server_mac 字段
+        // 渐进兼容旧数据库，为 storage_mounts 添加 extra_json、server_mac 与索引/MCP 权限字段
         let _ = conn.execute("ALTER TABLE storage_mounts ADD COLUMN extra_json TEXT;", []);
         let _ = conn.execute("ALTER TABLE storage_mounts ADD COLUMN server_mac TEXT;", []);
+        let _ = conn.execute("ALTER TABLE storage_mounts ADD COLUMN allow_index_search INTEGER NOT NULL DEFAULT 1;", []);
+        let _ = conn.execute("ALTER TABLE storage_mounts ADD COLUMN allow_mcp_read INTEGER NOT NULL DEFAULT 1;", []);
 
         Ok(())
     }
@@ -117,8 +121,8 @@ impl MeshDatabase {
                 mount_id, name, protocol, endpoint_url, root_path, auth_type,
                 username, password_encrypted, is_readonly, is_enabled, bind_interface,
                 status, last_error, last_synced_at, created_at, updated_at, extra_json,
-                server_mac
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                server_mac, allow_index_search, allow_mcp_read
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(mount_id) DO UPDATE SET
                 name = excluded.name,
                 protocol = excluded.protocol,
@@ -135,7 +139,9 @@ impl MeshDatabase {
                 last_synced_at = excluded.last_synced_at,
                 updated_at = excluded.updated_at,
                 extra_json = COALESCE(excluded.extra_json, storage_mounts.extra_json),
-                server_mac = COALESCE(excluded.server_mac, storage_mounts.server_mac)
+                server_mac = COALESCE(excluded.server_mac, storage_mounts.server_mac),
+                allow_index_search = excluded.allow_index_search,
+                allow_mcp_read = excluded.allow_mcp_read
             "#,
             params![
                 mount.mount_id,
@@ -155,7 +161,9 @@ impl MeshDatabase {
                 created_at,
                 updated_at,
                 mount.extra_json,
-                mount.server_mac
+                mount.server_mac,
+                mount.allow_index_search as i32,
+                mount.allow_mcp_read as i32
             ],
         )?;
         Ok(())
@@ -169,7 +177,7 @@ impl MeshDatabase {
                 mount_id, name, protocol, endpoint_url, root_path, auth_type,
                 username, password_encrypted, is_readonly, is_enabled, bind_interface,
                 status, last_error, last_synced_at, created_at, updated_at, extra_json,
-                server_mac
+                server_mac, allow_index_search, allow_mcp_read
             FROM storage_mounts
             WHERE mount_id = ?1
             "#,
@@ -196,6 +204,8 @@ impl MeshDatabase {
                 updated_at: row.get(15)?,
                 extra_json: row.get(16)?,
                 server_mac: row.get(17)?,
+                allow_index_search: row.get::<_, i32>(18)? != 0,
+                allow_mcp_read: row.get::<_, i32>(19)? != 0,
             }))
         } else {
             Ok(None)
@@ -210,7 +220,7 @@ impl MeshDatabase {
                 mount_id, name, protocol, endpoint_url, root_path, auth_type,
                 username, is_readonly, is_enabled, bind_interface,
                 status, last_error, last_synced_at, created_at, updated_at, extra_json,
-                server_mac
+                server_mac, allow_index_search, allow_mcp_read
             FROM storage_mounts
             ORDER BY created_at ASC
             "#,
@@ -236,6 +246,8 @@ impl MeshDatabase {
                 updated_at: row.get(14)?,
                 extra_json: row.get(15)?,
                 server_mac: row.get(16)?,
+                allow_index_search: row.get::<_, i32>(17)? != 0,
+                allow_mcp_read: row.get::<_, i32>(18)? != 0,
             })
         })?;
 
@@ -516,7 +528,7 @@ impl MeshDatabase {
                 mount_id, name, protocol, endpoint_url, root_path, auth_type,
                 username, password_encrypted, is_readonly, is_enabled, bind_interface,
                 status, last_error, last_synced_at, created_at, updated_at, extra_json,
-                server_mac
+                server_mac, allow_index_search, allow_mcp_read
             FROM storage_mounts
             ORDER BY created_at ASC
             "#,
@@ -542,6 +554,8 @@ impl MeshDatabase {
                 updated_at: row.get(15)?,
                 extra_json: row.get(16)?,
                 server_mac: row.get(17)?,
+                allow_index_search: row.get::<_, i32>(18)? != 0,
+                allow_mcp_read: row.get::<_, i32>(19)? != 0,
             })
         })?;
 

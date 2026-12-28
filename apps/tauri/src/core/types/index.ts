@@ -312,6 +312,8 @@ export interface StorageMountDto {
   updated_at: number;
   extra_json?: string;
   server_mac?: string;
+  allow_index_search?: boolean;
+  allow_mcp_read?: boolean;
 }
 
 export interface CreateMountRequest {
@@ -325,6 +327,8 @@ export interface CreateMountRequest {
   is_readonly?: boolean;
   bind_interface?: string;
   extra_json?: string;
+  allow_index_search?: boolean;
+  allow_mcp_read?: boolean;
 }
 
 export interface UpdateMountRequest {
@@ -338,6 +342,8 @@ export interface UpdateMountRequest {
   is_enabled?: boolean;
   bind_interface?: string;
   extra_json?: string;
+  allow_index_search?: boolean;
+  allow_mcp_read?: boolean;
 }
 
 export interface MountedFileDto {

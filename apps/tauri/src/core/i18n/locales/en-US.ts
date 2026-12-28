@@ -237,7 +237,7 @@ export default {
   settings: {
     title: "Settings",
     tabGeneral: "General",
-    tabLocalSearch: "Local Search",
+    tabLocalSearch: "Index & Search",
     tabMedia: "Media & Albums",
     tabShortcuts: "Shortcuts",
     tabPlugins: "Plugins",

@@ -1709,7 +1709,7 @@ impl MeshDatabase {
                 sm.protocol
             FROM mounted_files mf
             JOIN storage_mounts sm ON mf.mount_id = sm.mount_id
-            WHERE mf.is_dir = 0 AND sm.is_enabled = 1
+            WHERE mf.is_dir = 0 AND sm.is_enabled = 1 AND sm.allow_index_search = 1
               AND (mf.file_name LIKE ?1 OR mf.relative_path LIKE ?1)
             ORDER BY mf.modified_at DESC
             LIMIT ?2

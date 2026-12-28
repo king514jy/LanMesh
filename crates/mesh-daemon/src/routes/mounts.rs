@@ -335,8 +335,8 @@ pub async fn probe_active_mounts(state: &Arc<DaemonState>) {
                 endpoint_url: updated_endpoint,
             });
 
-            // 若连接成功且爬虫就绪：仅当存在未完成断点或全新挂载点时才进行爬取，已完成的不重复从头爬
-            if status == "active" {
+            // 若连接成功且爬虫就绪：仅当开启索引搜索且存在未完成断点或全新挂载点时才进行爬取，已完成的不重复从头爬
+            if status == "active" && mount.allow_index_search {
                 if let Some(crawler) = state_clone.mount_crawler.get() {
                     let should_crawl = {
                         let conn = state_clone.read_conn.lock().unwrap();
@@ -392,6 +392,10 @@ pub async fn create_mount(
     let root_path = req.root_path.unwrap_or_else(|| "/".to_string());
     let auth_type = req.auth_type.unwrap_or_else(|| "basic".to_string());
     let is_readonly = req.is_readonly.unwrap_or(false);
+    let allow_index_search = req.allow_index_search.unwrap_or(true);
+    let allow_mcp_read = req
+        .allow_mcp_read
+        .unwrap_or_else(|| req.protocol.eq_ignore_ascii_case("webdav"));
 
     // 1. 尝试初始化 WebDavProvider 并测试连通性
     if req.protocol.eq_ignore_ascii_case("webdav") {
@@ -437,6 +441,8 @@ pub async fn create_mount(
             updated_at: 0,
             extra_json: req.extra_json.clone(),
             server_mac: None,
+            allow_index_search,
+            allow_mcp_read,
         };
 
         let provider = match create_baidu_provider(&temp_dto) {
@@ -475,6 +481,8 @@ pub async fn create_mount(
             updated_at: 0,
             extra_json: req.extra_json.clone(),
             server_mac: None,
+            allow_index_search,
+            allow_mcp_read,
         };
 
         let provider = match create_aliyun_provider(&temp_dto) {
@@ -539,6 +547,8 @@ pub async fn create_mount(
         updated_at: 0,
         extra_json: req.extra_json,
         server_mac,
+        allow_index_search,
+        allow_mcp_read,
     };
 
     let conn = state.conn.lock().unwrap();
@@ -593,8 +603,10 @@ pub async fn test_mount(
                 last_error: None,
                 endpoint_url: None,
             });
-            if let Some(crawler) = state.mount_crawler.get() {
-                crawler.resume_or_start_crawl(&mount.mount_id, &mount.root_path).await;
+            if mount.allow_index_search {
+                if let Some(crawler) = state.mount_crawler.get() {
+                    crawler.resume_or_start_crawl(&mount.mount_id, &mount.root_path).await;
+                }
             }
             (StatusCode::OK, Json(ApiResponse::ok("Connection successful".to_string())))
         }
@@ -627,8 +639,10 @@ pub async fn test_mount(
                         last_error: None,
                         endpoint_url: Some(new_url.clone()),
                     });
-                    if let Some(crawler) = state.mount_crawler.get() {
-                        crawler.resume_or_start_crawl(&mount.mount_id, &mount.root_path).await;
+                    if mount.allow_index_search {
+                        if let Some(crawler) = state.mount_crawler.get() {
+                            crawler.resume_or_start_crawl(&mount.mount_id, &mount.root_path).await;
+                        }
                     }
                     return (
                         StatusCode::OK,
@@ -673,6 +687,9 @@ pub async fn crawl_mount_handler(
     if !mount.is_enabled {
         return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(400, "Mount is disabled")));
     }
+    if !mount.allow_index_search {
+        return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(400, "该挂载点未开启索引与搜索")));
+    }
 
     if let Some(crawler) = state.mount_crawler.get() {
         crawler.force_fresh_crawl(&mount.mount_id, &mount.root_path).await;
@@ -698,25 +715,35 @@ pub async fn update_mount(
     };
 
     let name = req.name.unwrap_or(existing.name);
-    let endpoint_url = req.endpoint_url.unwrap_or(existing.endpoint_url);
-    let root_path = req.root_path.unwrap_or(existing.root_path);
-    let auth_type = req.auth_type.unwrap_or(existing.auth_type);
+    let endpoint_url = req.endpoint_url.unwrap_or(existing.endpoint_url.clone());
+    let root_path = req.root_path.unwrap_or(existing.root_path.clone());
+    let auth_type = req.auth_type.unwrap_or(existing.auth_type.clone());
     let username = match req.username {
         Some(u) if !u.trim().is_empty() => Some(u.trim().to_string()),
         Some(_) => None,
-        None => existing.username,
+        None => existing.username.clone(),
     };
+    let password_changed = req.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
     let password = match req.password {
         Some(p) if !p.is_empty() => Some(p),
-        _ => existing.password,
+        _ => existing.password.clone(),
     };
     let is_readonly = req.is_readonly.unwrap_or(existing.is_readonly);
     let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
-    let bind_iface = req.bind_interface.unwrap_or(existing.bind_interface);
-    let extra_json = req.extra_json.or(existing.extra_json);
+    let bind_iface = req.bind_interface.unwrap_or(existing.bind_interface.clone());
+    let extra_json = req.extra_json.or(existing.extra_json.clone());
+    let allow_index_search = req.allow_index_search.unwrap_or(existing.allow_index_search);
+    let allow_mcp_read = req.allow_mcp_read.unwrap_or(existing.allow_mcp_read);
 
-    // 针对 WebDAV 协议进行连通性验证
-    if existing.protocol.eq_ignore_ascii_case("webdav") {
+    let connection_changed = endpoint_url != existing.endpoint_url
+        || root_path != existing.root_path
+        || auth_type != existing.auth_type
+        || username != existing.username
+        || password_changed
+        || bind_iface != existing.bind_interface;
+
+    // 仅当连接参数实际变更时才验证 WebDAV 连通性，避免在设置页切换索引/MCP权限开关时因 NAS 离线而阻塞或失败
+    if connection_changed && existing.protocol.eq_ignore_ascii_case("webdav") {
         let provider_res = WebDavProvider::new(
             mount_id.clone(),
             endpoint_url.clone(),
@@ -741,7 +768,7 @@ pub async fn update_mount(
         }
     }
 
-    let server_mac = if existing.protocol.eq_ignore_ascii_case("webdav") {
+    let server_mac = if connection_changed && existing.protocol.eq_ignore_ascii_case("webdav") {
         if let Ok(u) = url::Url::parse(&endpoint_url) {
             if let Some(h) = u.host_str() {
                 if let Ok(ipv4) = h.parse::<std::net::Ipv4Addr>() {
@@ -759,6 +786,12 @@ pub async fn update_mount(
         existing.server_mac
     };
 
+    let (next_status, next_last_error) = if connection_changed {
+        ("active".to_string(), None)
+    } else {
+        (existing.status.clone(), existing.last_error.clone())
+    };
+
     let dto = StorageMountDto {
         mount_id: mount_id.clone(),
         name,
@@ -771,18 +804,28 @@ pub async fn update_mount(
         is_readonly,
         is_enabled,
         bind_interface: bind_iface,
-        status: "active".to_string(),
-        last_error: None,
+        status: next_status,
+        last_error: next_last_error,
         last_synced_at: existing.last_synced_at,
         created_at: existing.created_at,
         updated_at: chrono::Utc::now().timestamp_millis(),
         extra_json,
         server_mac,
+        allow_index_search,
+        allow_mcp_read,
     };
 
-    let conn = state.conn.lock().unwrap();
-    if let Err(e) = MeshDatabase::upsert_storage_mount(&conn, &dto) {
-        return Json(ApiResponse::err(500, format!("Failed to update mount: {}", e)));
+    {
+        let conn = state.conn.lock().unwrap();
+        if let Err(e) = MeshDatabase::upsert_storage_mount(&conn, &dto) {
+            return Json(ApiResponse::err(500, format!("Failed to update mount: {}", e)));
+        }
+    }
+
+    if !existing.allow_index_search && dto.allow_index_search && dto.is_enabled && dto.status == "active" {
+        if let Some(crawler) = state.mount_crawler.get() {
+            crawler.resume_or_start_crawl(&dto.mount_id, &dto.root_path).await;
+        }
     }
 
     let mut resp_dto = dto;

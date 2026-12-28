@@ -314,6 +314,78 @@
                 </div>
               </div>
             </section>
+
+            <!-- 外部存储与网盘（WebDAV / 百度网盘 / 阿里云盘）索引与 MCP 读取权限 -->
+            <section>
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="nature-settings-group-title !mb-0">{{ t("localSpace.mountSearchTitle") }}</h3>
+                <Button
+                  size="small"
+                  severity="secondary"
+                  outlined
+                  class="text-xs px-2.5 py-1"
+                  @click="emit('openMountManager')"
+                >
+                  <span>{{ t("localSpace.mountSearchManageBtn") }}</span>
+                </Button>
+              </div>
+              <p class="nature-settings-hint mb-2.5">{{ t("localSpace.mountSearchTip") }}</p>
+
+              <div v-if="props.fn.mounts.mounts.length === 0" class="nature-settings-group">
+                <div class="nature-settings-field text-xs text-slate-400">
+                  {{ t("localSpace.mountSearchEmpty") }}
+                </div>
+              </div>
+
+              <div v-else class="space-y-3">
+                <div
+                  v-for="mount in props.fn.mounts.mounts"
+                  :key="mount.mount_id"
+                  class="nature-settings-group"
+                >
+                  <div class="nature-settings-field flex items-center justify-between gap-2 pb-2 border-b border-black/[0.05] dark:border-white/[0.06]">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <NatureMountProtocolIcon :protocol="mount.protocol" :size="18" class="shrink-0" />
+                      <span class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">{{ mount.name }}</span>
+                      <span class="px-1.5 py-0.5 rounded text-[10px] uppercase font-mono font-bold bg-primary/10 text-primary shrink-0">
+                        {{ mount.protocol }}
+                      </span>
+                    </div>
+                    <span
+                      class="w-2 h-2 rounded-full shrink-0"
+                      :class="mount.status === 'active' ? 'bg-emerald-500' : mount.status === 'auth_expired' ? 'bg-amber-500' : 'bg-rose-500'"
+                      :title="mount.status"
+                    ></span>
+                  </div>
+
+                  <div class="nature-settings-field flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <label class="nature-settings-label">{{ t("localSpace.mountAllowIndexLabel") }}</label>
+                      <p class="nature-settings-hint">{{ t("localSpace.mountAllowIndexHint") }}</p>
+                    </div>
+                    <ToggleSwitch
+                      :modelValue="mount.allow_index_search ?? true"
+                      :disabled="Boolean(updatingMountIds[mount.mount_id])"
+                      class="shrink-0"
+                      @update:modelValue="(val: boolean) => toggleMountPermission(mount, 'allow_index_search', val)"
+                    />
+                  </div>
+
+                  <div class="nature-settings-field flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <label class="nature-settings-label">{{ t("localSpace.mountAllowMcpLabel") }}</label>
+                      <p class="nature-settings-hint">{{ t("localSpace.mountAllowMcpHint") }}</p>
+                    </div>
+                    <ToggleSwitch
+                      :modelValue="mount.allow_mcp_read ?? false"
+                      :disabled="Boolean(updatingMountIds[mount.mount_id])"
+                      class="shrink-0"
+                      @update:modelValue="(val: boolean) => toggleMountPermission(mount, 'allow_mcp_read', val)"
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
 
           <!-- ==================== 1.5 本地搜索设置（除共享和深度解析以外的本机目录） ==================== -->
@@ -440,6 +512,78 @@
                         <Trash2 :size="12" />
                       </button>
                     </span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 外部存储与网盘（WebDAV / 百度网盘 / 阿里云盘）索引与 MCP 读取权限 -->
+            <section>
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="nature-settings-group-title !mb-0">{{ t("localSpace.mountSearchTitle") }}</h3>
+                <Button
+                  size="small"
+                  severity="secondary"
+                  outlined
+                  class="text-xs px-2.5 py-1"
+                  @click="emit('openMountManager')"
+                >
+                  <span>{{ t("localSpace.mountSearchManageBtn") }}</span>
+                </Button>
+              </div>
+              <p class="nature-settings-hint mb-2.5">{{ t("localSpace.mountSearchTip") }}</p>
+
+              <div v-if="props.fn.mounts.mounts.length === 0" class="nature-settings-group">
+                <div class="nature-settings-field text-xs text-slate-400">
+                  {{ t("localSpace.mountSearchEmpty") }}
+                </div>
+              </div>
+
+              <div v-else class="space-y-3">
+                <div
+                  v-for="mount in props.fn.mounts.mounts"
+                  :key="mount.mount_id"
+                  class="nature-settings-group"
+                >
+                  <div class="nature-settings-field flex items-center justify-between gap-2 pb-2 border-b border-black/[0.05] dark:border-white/[0.06]">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <NatureMountProtocolIcon :protocol="mount.protocol" :size="18" class="shrink-0" />
+                      <span class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">{{ mount.name }}</span>
+                      <span class="px-1.5 py-0.5 rounded text-[10px] uppercase font-mono font-bold bg-primary/10 text-primary shrink-0">
+                        {{ mount.protocol }}
+                      </span>
+                    </div>
+                    <span
+                      class="w-2 h-2 rounded-full shrink-0"
+                      :class="mount.status === 'active' ? 'bg-emerald-500' : mount.status === 'auth_expired' ? 'bg-amber-500' : 'bg-rose-500'"
+                      :title="mount.status"
+                    ></span>
+                  </div>
+
+                  <div class="nature-settings-field flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <label class="nature-settings-label">{{ t("localSpace.mountAllowIndexLabel") }}</label>
+                      <p class="nature-settings-hint">{{ t("localSpace.mountAllowIndexHint") }}</p>
+                    </div>
+                    <ToggleSwitch
+                      :modelValue="mount.allow_index_search ?? true"
+                      :disabled="Boolean(updatingMountIds[mount.mount_id])"
+                      class="shrink-0"
+                      @update:modelValue="(val: boolean) => toggleMountPermission(mount, 'allow_index_search', val)"
+                    />
+                  </div>
+
+                  <div class="nature-settings-field flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <label class="nature-settings-label">{{ t("localSpace.mountAllowMcpLabel") }}</label>
+                      <p class="nature-settings-hint">{{ t("localSpace.mountAllowMcpHint") }}</p>
+                    </div>
+                    <ToggleSwitch
+                      :modelValue="mount.allow_mcp_read ?? false"
+                      :disabled="Boolean(updatingMountIds[mount.mount_id])"
+                      class="shrink-0"
+                      @update:modelValue="(val: boolean) => toggleMountPermission(mount, 'allow_mcp_read', val)"
+                    />
                   </div>
                 </div>
               </div>
@@ -1525,6 +1669,7 @@ watch(activeTab, (tab) => {
     props.fn.ai.loadAll(props.fn.devices.localDevice.endpoint);
   } else if (tab === "local_search") {
     loadQuickIndexStatus();
+    props.fn.mounts.loadMounts();
   } else if (tab === "plugins" || tab === "shortcuts") {
     props.fn.plugin.fetchPlugins(props.fn.devices.localDevice.endpoint);
   } else if (tab === "tools") {
@@ -1551,6 +1696,37 @@ const toast = useToast();
 
 const quickIndexStatus = ref<QuickIndexStatusResponse | null>(null);
 const quickIndexRefreshing = ref(false);
+const updatingMountIds = ref<Record<string, boolean>>({});
+
+async function toggleMountPermission(
+  mount: { mount_id: string; name: string },
+  field: "allow_index_search" | "allow_mcp_read",
+  val: boolean
+) {
+  if (updatingMountIds.value[mount.mount_id]) return;
+  updatingMountIds.value = { ...updatingMountIds.value, [mount.mount_id]: true };
+  try {
+    const res = await props.fn.mounts.updateMount(mount.mount_id, { [field]: Boolean(val) });
+    if (res.success) {
+      toast.add({
+        severity: "success",
+        summary: t("localSpace.mountPermSaved", { name: mount.name }),
+        life: 2000,
+      });
+    } else {
+      toast.add({
+        severity: "error",
+        summary: t("localSpace.mountPermSaveFailed"),
+        detail: res.message,
+        life: 3500,
+      });
+    }
+  } finally {
+    const next = { ...updatingMountIds.value };
+    delete next[mount.mount_id];
+    updatingMountIds.value = next;
+  }
+}
 
 const quickSystemScopes = computed(() => [
   { key: "desktop", label: t("localSpace.quickSearchScopeDesktop") },
