@@ -81,7 +81,19 @@ pub async fn run_mcp_stdio_bridge(port: u16) -> Result<()> {
 #[derive(RustEmbed)]
 #[folder = "static/"]
 #[exclude = "file-viewer/*"]
+#[exclude = ".gitkeep"]
 struct Assets;
+
+fn is_static_asset_path(path: &str) -> bool {
+    if path.starts_with("assets/") || path.starts_with("icons/") {
+        return true;
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or(path);
+    match last_segment.rsplit_once('.') {
+        Some((_stem, ext)) if !ext.is_empty() => !ext.eq_ignore_ascii_case("html"),
+        _ => false,
+    }
+}
 
 async fn static_handler(uri: Uri) -> Response {
     let mut path = uri.path().trim_start_matches('/').to_string();
@@ -137,6 +149,8 @@ async fn static_handler(uri: Uri) -> Response {
                     let candidate = dist_root.join(&path);
                     let target = if candidate.is_file() {
                         Some((candidate, path.clone()))
+                    } else if is_static_asset_path(&path) {
+                        return (StatusCode::NOT_FOUND, "404 Asset Not Found").into_response();
                     } else {
                         let fallback = dist_root.join("index.html");
                         if fallback.is_file() {
@@ -170,15 +184,37 @@ async fn static_handler(uri: Uri) -> Response {
 
     match Assets::get(&path) {
         Some(content) => {
+            if path == "index.html" {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                        (header::CACHE_CONTROL, "no-cache".to_string()),
+                    ],
+                    content.data,
+                )
+                    .into_response();
+            }
             let mime = mime_guess::from_path(&path)
                 .first_or_octet_stream()
                 .to_string();
             ([(header::CONTENT_TYPE, mime)], content.data).into_response()
         }
-        None => match Assets::get("index.html") {
-            Some(content) => ([(header::CONTENT_TYPE, "text/html")], content.data).into_response(),
-            None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
-        },
+        None => {
+            if is_static_asset_path(&path) {
+                return (StatusCode::NOT_FOUND, "404 Asset Not Found").into_response();
+            }
+            match Assets::get("index.html") {
+                Some(content) => (
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                        (header::CACHE_CONTROL, "no-cache".to_string()),
+                    ],
+                    content.data,
+                )
+                    .into_response(),
+                None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
+            }
+        }
     }
 }
 
@@ -1534,5 +1570,29 @@ mod tests {
         assert_eq!(std::fs::metadata(&final_resumed).unwrap().len(), 30);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_static_asset_path() {
+        assert!(is_static_asset_path("assets/index-Dmz2TfE8.js"));
+        assert!(is_static_asset_path("assets/index-DYlfq8aU.css"));
+        assert!(is_static_asset_path("assets/worker.wasm"));
+        assert!(is_static_asset_path("icons/Icon-192.png"));
+        assert!(is_static_asset_path("favicon.ico"));
+        assert!(!is_static_asset_path("index.html"));
+        assert!(!is_static_asset_path("mobile"));
+        assert!(!is_static_asset_path("share/abc123"));
+    }
+
+    #[tokio::test]
+    async fn test_static_asset_missing_returns_404_not_html() {
+        let resp = static_handler(Uri::from_static("/assets/nonexistent-module-check.js")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(!ct.contains("text/html"));
     }
 }

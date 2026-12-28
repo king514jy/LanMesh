@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "copy:viewer-assets": "file-viewer-copy-assets ./public/file-viewer",
-    "build": "pnpm run copy:viewer-assets && vue-tsc --noEmit && vite build",
+    "sync:daemon-static": "node ./scripts/sync-daemon-static.mjs",
+    "build": "pnpm run copy:viewer-assets && vue-tsc --noEmit && vite build && pnpm run sync:daemon-static",
     "package": "powershell -ExecutionPolicy Bypass -File ../../scripts/build.ps1",
     "preview": "vite preview",
     "tauri": "tauri"

@@ -616,6 +616,11 @@ fi
 echo "Building frontend production assets..."
 $PACKAGE_MANAGER run build
 
+if [ ! -f "$ROOT_DIR/crates/mesh-daemon/static/index.html" ] || [ ! -d "$ROOT_DIR/crates/mesh-daemon/static/assets" ]; then
+    echo -e "${RED}[ERROR] Daemon static assets were not synced to crates/mesh-daemon/static/ after frontend build!${NC}"
+    exit 1
+fi
+
 # macOS Rust environment for Tauri (which embeds mesh-daemon directly)
 cd "$ROOT_DIR"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"

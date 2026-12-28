@@ -56,7 +56,7 @@ key.txt
 # Generated Viewer Assets & Daemon Static Build Outputs
 apps/tauri/public/file-viewer/
 crates/mesh-daemon/static/*
-!crates/mesh-daemon/static/index.html
+!crates/mesh-daemon/static/.gitkeep
 
 # Platform Binaries & Packaging Outputs
 dist_lan_mesh/

@@ -3,6 +3,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=static");
+    println!("cargo:rerun-if-changed=static/index.html");
+    println!("cargo:rerun-if-changed=static/assets");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         if let Some(lib_path) = find_clang_rt_osx() {
