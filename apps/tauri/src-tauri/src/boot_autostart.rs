@@ -55,7 +55,16 @@ pub fn sync_with_daemon(app: &App, daemon_port: u16) {
         std::thread::spawn(move || {
             use tauri_plugin_autostart::ManagerExt;
 
-            let Some(desired) = fetch_daemon_autostart_setting(daemon_port) else {
+            let mut desired_opt = None;
+            for _ in 0..15 {
+                if let Some(val) = fetch_daemon_autostart_setting(daemon_port) {
+                    desired_opt = Some(val);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+
+            let Some(desired) = desired_opt else {
                 log::warn!(
                     "未能从 Daemon (port {}) 获取 autostart 设置，保持现有系统自启状态",
                     daemon_port
@@ -66,12 +75,17 @@ pub fn sync_with_daemon(app: &App, daemon_port: u16) {
             let mgr = handle.autolaunch();
             let current = mgr.is_enabled().unwrap_or(false);
 
-            if desired && !current {
+            if desired {
+                // 即使当前已启用，也刷新为当前可执行文件路径，避免重装或更换目录后路径过期
                 match mgr.enable() {
-                    Ok(()) => log::info!("已根据用户设置开启开机自启动"),
+                    Ok(()) => {
+                        if !current {
+                            log::info!("已根据用户设置开启开机自启动");
+                        }
+                    }
                     Err(e) => log::warn!("开启开机自启动失败: {}", e),
                 }
-            } else if !desired && current {
+            } else if current {
                 match mgr.disable() {
                     Ok(()) => log::info!("已根据用户设置关闭开机自启动"),
                     Err(e) => log::warn!("关闭开机自启动失败: {}", e),

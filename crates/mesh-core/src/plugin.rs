@@ -252,7 +252,7 @@ pub struct PluginAgentAction {
     pub label: String,
     #[serde(default)]
     pub description: String,
-    /// "headless" | "gui"
+    /// "headless" | "gui" | "live_window"
     #[serde(default = "default_agent_mode")]
     pub mode: String,
     /// "read_only" | "create_copy" | "open_gui"
@@ -260,6 +260,10 @@ pub struct PluginAgentAction {
     pub safety: String,
     #[serde(default = "default_agent_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub live_endpoint: Option<String>,
+    #[serde(default)]
+    pub live_method: Option<String>,
 }
 
 /// 插件 MCP 联邦调度能力声明（[agent] 节）

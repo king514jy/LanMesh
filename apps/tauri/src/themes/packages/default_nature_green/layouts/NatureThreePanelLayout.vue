@@ -1569,6 +1569,12 @@ function handleCloseQuickTransfer() {
   draggedTransferPaths.value = [];
 }
 
+watch(showQuickTransferModal, (visible) => {
+  if (!visible) {
+    draggedTransferPaths.value = [];
+  }
+});
+
 async function handleGlobalFilesDrop(paths: string[]) {
   if (!paths || paths.length === 0) return;
 

@@ -396,6 +396,7 @@ export class ApiService {
           autostart: d.autostart !== undefined ? !!d.autostart : true,
           close_action: "tray",
           screenshot_hotkey: d.screenshot_hotkey || "Ctrl+Alt+A",
+          mini_window_hotkey: typeof d.mini_window_hotkey === "string" ? d.mini_window_hotkey : "Ctrl+`",
         };
       }
     } catch (err) {
@@ -414,6 +415,7 @@ export class ApiService {
         inbox_dir: settings.inbox_dir,
         autostart: settings.autostart,
         screenshot_hotkey: settings.screenshot_hotkey,
+        mini_window_hotkey: settings.mini_window_hotkey,
         restart: false,
       });
       return res.data?.success === true;

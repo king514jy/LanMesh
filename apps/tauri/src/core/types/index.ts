@@ -164,6 +164,7 @@ export interface SystemSettings {
   autostart: boolean;
   close_action: "tray" | "ask" | "exit";
   tray_click_action?: "mini" | "main";
+  mini_window_hotkey?: string;
   drag_sensing_enabled?: boolean;
   screenshot_hotkey?: string;
   enable_compute?: boolean;

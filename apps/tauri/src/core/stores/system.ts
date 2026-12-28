@@ -15,6 +15,7 @@ export const useSystemStore = defineStore("system", () => {
   const trayClickAction = ref<"mini" | "main">("main");
   const dragSensingEnabled = ref<boolean>(true);
   const screenshotHotkey = ref<string>("Ctrl+Alt+A");
+  const miniWindowHotkey = ref<string>("Ctrl+`");
   const enableCompute = ref<boolean>(false);
   const hardwareGpu = ref<string>("");
   const hardwareSummary = ref<string>("");
@@ -197,11 +198,15 @@ export const useSystemStore = defineStore("system", () => {
         if (data.drag_sensing_enabled !== undefined) {
           dragSensingEnabled.value = !!data.drag_sensing_enabled;
         }
+        if (data.mini_window_hotkey !== undefined) {
+          miniWindowHotkey.value = data.mini_window_hotkey;
+        }
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           await invoke("set_tray_click_action", { action: trayClickAction.value });
           await invoke("set_drag_sensing_enabled", { enabled: dragSensingEnabled.value });
           await invoke("set_autostart_enabled", { enabled: autostart.value });
+          await invoke("set_mini_window_hotkey", { hotkey: miniWindowHotkey.value });
         } catch (_) {}
         if (data.screenshot_hotkey) {
           screenshotHotkey.value = data.screenshot_hotkey;
@@ -269,6 +274,7 @@ export const useSystemStore = defineStore("system", () => {
         } catch (_) {}
       }
       if (settings.screenshot_hotkey !== undefined) screenshotHotkey.value = settings.screenshot_hotkey;
+      if (settings.mini_window_hotkey !== undefined) miniWindowHotkey.value = settings.mini_window_hotkey;
       if (settings.enable_compute !== undefined) enableCompute.value = settings.enable_compute;
       if (settings.drag_sensing_enabled !== undefined) {
         dragSensingEnabled.value = settings.drag_sensing_enabled;
@@ -295,6 +301,24 @@ export const useSystemStore = defineStore("system", () => {
 
   async function updateScreenshotHotkey(hotkey: string, customEndpoint?: string): Promise<boolean> {
     return await updateConfig({ screenshot_hotkey: hotkey }, customEndpoint);
+  }
+
+  async function updateMiniWindowHotkey(hotkey: string, customEndpoint?: string): Promise<boolean> {
+    let finalHotkey = hotkey.trim();
+    if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        finalHotkey = await invoke<string>("set_mini_window_hotkey", { hotkey: finalHotkey });
+      } catch (e) {
+        console.warn("[SystemStore] set_mini_window_hotkey failed:", e);
+        return false;
+      }
+    }
+    const ok = await updateConfig({ mini_window_hotkey: finalHotkey }, customEndpoint);
+    if (ok) {
+      miniWindowHotkey.value = finalHotkey;
+    }
+    return ok;
   }
 
   async function openInExplorer(path: string): Promise<boolean> {
@@ -440,6 +464,7 @@ export const useSystemStore = defineStore("system", () => {
     dragSensingEnabled,
     setDragSensingEnabled,
     screenshotHotkey,
+    miniWindowHotkey,
     enableCompute,
     hardwareGpu,
     hardwareSummary,
@@ -476,6 +501,7 @@ export const useSystemStore = defineStore("system", () => {
     updateConfig,
     triggerScreenshot,
     updateScreenshotHotkey,
+    updateMiniWindowHotkey,
     openInExplorer,
     firewallStatus,
     checkFirewallStatus,

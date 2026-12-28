@@ -1719,6 +1719,92 @@ impl PluginManager {
             "message": "已将调色配方实时同步到当前打开的编辑窗口画布（支持 Ctrl+Z 撤销）",
         }))
     }
+
+    pub async fn invoke_active_session_endpoint(
+        &self,
+        plugin_id: &str,
+        session_id: Option<&str>,
+        method: &str,
+        endpoint_path: &str,
+        params: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let mut candidates: Vec<(String, String, u16, String, Instant)> = {
+            let map = self.hosted_sessions.read().unwrap();
+            map.values()
+                .filter(|s| s.plugin_id == plugin_id)
+                .map(|s| {
+                    (
+                        s.session_id.clone(),
+                        s.window_label.clone(),
+                        s.port,
+                        s.token.clone(),
+                        s._created_at,
+                    )
+                })
+                .collect()
+        };
+        candidates.sort_by(|a, b| b.4.cmp(&a.4));
+
+        let target = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.into_iter().find(|c| c.0 == sid)
+        } else {
+            candidates.into_iter().next()
+        };
+
+        let Some((sid, window_label, port, token, _)) = target else {
+            return Err(anyhow!(
+                "当前没有已打开的 '{}' 窗口；请先在蓝脉打开图片编辑插件窗口",
+                plugin_id
+            ));
+        };
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()?;
+
+        let url = format!("http://127.0.0.1:{}{}", port, endpoint_path);
+        let mut req = if method.eq_ignore_ascii_case("GET") {
+            client.get(&url)
+        } else {
+            let r = client.post(&url);
+            if let Some(p) = params {
+                r.json(p)
+            } else {
+                r
+            }
+        };
+        if !token.is_empty() {
+            req = req.header("x-plugin-token", &token);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("连接已打开插件窗口失败: {}", e))?;
+        let status = resp.status();
+        let mut body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("解析插件窗口响应失败: {}", e))?;
+
+        if !status.is_success() || !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let err_msg = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("插件窗口拒绝了实时请求");
+            return Err(anyhow!("{}", err_msg));
+        }
+
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("mode".to_string(), serde_json::json!("live_window"));
+            obj.insert("plugin_id".to_string(), serde_json::json!(plugin_id));
+            obj.insert("session_id".to_string(), serde_json::json!(sid));
+            obj.insert("window_label".to_string(), serde_json::json!(window_label));
+        }
+
+        Ok(body)
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

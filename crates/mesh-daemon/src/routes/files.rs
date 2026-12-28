@@ -745,9 +745,10 @@ pub async fn write_file_direct(
 
     let (item_type, text_content, display_name) = if let Some(ref text) = payload.content_text {
         let _ = state.clipboard.write_text(text);
-        mesh_core::send_system_notification(
-            "LanMesh 收到文本",
-            &format!("来自「{}」: 已自动复制到剪贴板", sender_display),
+        mesh_core::send_text_received_notification(
+            &format!("来自「{}」的文本", sender_display),
+            text,
+            state.clipboard.clone(),
         );
         ("text".to_string(), Some(text.clone()), "文本留言".to_string())
     } else {

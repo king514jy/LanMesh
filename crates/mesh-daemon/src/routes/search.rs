@@ -104,7 +104,12 @@ pub async fn search_files(
     }
 
     // 1.8 联合检索本机轻量文件名快搜库（lanmesh_quick_index.db；严格仅 Loopback 可见，按路径去重 + 幽灵自愈）
-    if is_loopback && !req.query.trim().is_empty() {
+    let quick_enabled = state
+        .quick_index_worker
+        .get()
+        .map(|w| w.get_config().enabled)
+        .unwrap_or(false);
+    if is_loopback && quick_enabled && !req.query.trim().is_empty() {
         let quick_candidates = {
             let qconn = state.quick_read_conn.lock().unwrap();
             mesh_core::QuickIndexDb::search(

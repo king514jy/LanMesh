@@ -130,10 +130,20 @@ fn fallback_open_in_explorer(target: &Path) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open")
-            .arg(if target.is_file() { "-R" } else { "" })
-            .arg(target)
-            .spawn();
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R").arg(target);
+        } else if target.is_dir() {
+            cmd.arg(target);
+        } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+            cmd.arg(parent);
+        } else {
+            warn!("Cannot open non-existent path on macOS: {:?}", target);
+            return;
+        }
+        if let Err(e) = cmd.spawn() {
+            warn!("Failed to spawn open for {:?}: {}", target, e);
+        }
     }
 
     #[cfg(all(not(windows), not(target_os = "macos")))]

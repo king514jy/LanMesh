@@ -1,4 +1,5 @@
 mod boot_autostart;
+mod mini_hotkey;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -502,6 +503,7 @@ pub fn switch_to_main_inner(app: &tauri::AppHandle) {
     state.is_mini_expanded.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(mini_window) = app.get_webview_window("mini") {
         let _ = mini_window.hide();
+        let _ = app.emit("capsule-mode", "hidden");
     }
     show_main_window_inner(app);
 }
@@ -612,6 +614,19 @@ fn get_tray_click_action(state: tauri::State<WindowStateManager>) -> String {
 #[tauri::command]
 fn set_tray_click_action(state: tauri::State<WindowStateManager>, action: String) {
     *state.tray_click_action.lock().unwrap() = action;
+}
+
+#[tauri::command]
+fn get_mini_window_hotkey(mgr: tauri::State<mini_hotkey::MiniHotkeyManager>) -> String {
+    mgr.get_hotkey()
+}
+
+#[tauri::command]
+fn set_mini_window_hotkey(
+    mgr: tauri::State<mini_hotkey::MiniHotkeyManager>,
+    hotkey: String,
+) -> Result<String, String> {
+    mgr.update_hotkey(&hotkey)
 }
 
 #[tauri::command]
@@ -1450,6 +1465,7 @@ fn update_tray_locale(app: tauri::AppHandle, locale: String) -> Result<(), Strin
 pub fn run() {
     tauri::Builder::default()
         .manage(WindowStateManager::default())
+        .manage(mini_hotkey::MiniHotkeyManager::new())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window_inner(app);
         }))
@@ -1466,6 +1482,8 @@ pub fn run() {
             get_daemon_endpoint,
             get_tray_click_action,
             set_tray_click_action,
+            get_mini_window_hotkey,
+            set_mini_window_hotkey,
             get_drag_sensing_enabled,
             set_drag_sensing_enabled,
             show_capsule_window,
@@ -1631,6 +1649,12 @@ pub fn run() {
             let daemon_port = resolve_daemon_port();
             boot_autostart::sync_with_daemon(app, daemon_port);
 
+            // 启动极简快传小窗全局快捷键监听
+            let initial_mini_hotkey = mini_hotkey::fetch_daemon_mini_hotkey(daemon_port)
+                .unwrap_or_else(|| mini_hotkey::DEFAULT_MINI_HOTKEY.to_string());
+            app.state::<mini_hotkey::MiniHotkeyManager>()
+                .start(app.handle().clone(), initial_mini_hotkey);
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1680,6 +1704,7 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = _event {
+                _app_handle.state::<mini_hotkey::MiniHotkeyManager>().stop();
                 if !IS_APP_EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     trigger_embedded_daemon_shutdown();
                 }

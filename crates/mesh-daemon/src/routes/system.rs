@@ -89,7 +89,7 @@ pub async fn get_system_config(
         (cfg.to_node_info(), cfg.port)
     };
 
-    let (saved_port, autostart, screenshot_hotkey, inbox_dir, receive_mode, tray_click_action, drag_sensing_enabled, enable_compute) = {
+    let (saved_port, autostart, screenshot_hotkey, inbox_dir, receive_mode, tray_click_action, mini_window_hotkey, drag_sensing_enabled, enable_compute) = {
         let conn = state.read_conn.lock().unwrap();
         let sp = MeshDatabase::get_setting(&conn, "server_port")
             .ok()
@@ -109,6 +109,10 @@ pub async fn get_system_config(
             .ok()
             .flatten()
             .unwrap_or_else(|| "main".to_string());
+        let mini_window_hotkey = MeshDatabase::get_setting(&conn, "mini_window_hotkey")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Ctrl+`".to_string());
         let drag_sensing_enabled = MeshDatabase::get_setting(&conn, "drag_sensing_enabled")
             .ok()
             .flatten()
@@ -121,7 +125,7 @@ pub async fn get_system_config(
             .unwrap_or_else(|| {
                 state.config.lock().unwrap().enable_compute
             });
-        (sp, auto, hotkey, inbox, mode, tray_click_action, drag_sensing_enabled, compute)
+        (sp, auto, hotkey, inbox, mode, tray_click_action, mini_window_hotkey, drag_sensing_enabled, compute)
     };
 
     let default_inbox_dir = Some(MeshDatabase::resolve_default_inbox_directory().to_string_lossy().to_string());
@@ -213,6 +217,7 @@ pub async fn get_system_config(
         screenshot_hotkey,
         receive_mode,
         tray_click_action,
+        mini_window_hotkey,
         drag_sensing_enabled,
         enable_compute: effective_enable_compute,
         hardware_gpu,
@@ -294,6 +299,15 @@ pub async fn update_system_config(
             }
         }
 
+        if let Some(ref hotkey) = payload.mini_window_hotkey {
+            let trimmed = hotkey.trim();
+            if let Err(e) = MeshDatabase::set_setting(&conn, "mini_window_hotkey", trimmed) {
+                warn!("Failed to persist mini_window_hotkey to SQLite: {}", e);
+                return Json(ApiResponse::err(500, format!("保存小窗快捷键失败: {}", e)));
+            }
+            info!("Persisted mini_window_hotkey '{}' to SQLite database", trimmed);
+        }
+
         if let Some(ref inbox) = payload.inbox_dir {
             let trimmed = inbox.trim();
             if !trimmed.is_empty() {
@@ -371,6 +385,7 @@ pub async fn update_system_config(
         "autostart": updated_autostart,
         "screenshot_hotkey": updated_screenshot_hotkey,
         "tray_click_action": payload.tray_click_action,
+        "mini_window_hotkey": payload.mini_window_hotkey,
         "will_restart": payload.restart,
         "message": if payload.restart {
             "配置已保存至 SQLite，服务将在 1 秒后自动重启生效。"

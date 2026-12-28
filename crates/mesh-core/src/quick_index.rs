@@ -348,7 +348,7 @@ impl QuickIndexDb {
 
         for drive in fixed_drives {
             let d_cmp = Self::normalize_compare_str(&drive);
-            if included_set.is_empty() || included_set.contains(&d_cmp) {
+            if included_set.contains(&d_cmp) {
                 push_unique(Some(PathBuf::from(drive)));
             }
         }
@@ -866,10 +866,8 @@ impl QuickIndexDb {
     ) -> Result<QuickReconcileSummary> {
         let mut summary = QuickReconcileSummary::default();
         if !cfg.enabled || roots.is_empty() {
-            if !cfg.enabled {
-                if let Ok(guard) = writer_conn.lock() {
-                    let _ = Self::clear_all(&guard);
-                }
+            if let Ok(guard) = writer_conn.lock() {
+                let _ = Self::clear_all(&guard);
             }
             return Ok(summary);
         }
@@ -1302,7 +1300,10 @@ mod tests {
 
         let db_path = test_dir.join(QUICK_INDEX_DB_NAME);
         let conn = Arc::new(Mutex::new(QuickIndexDb::open_writer(&db_path)?));
-        let cfg = QuickIndexConfig::default();
+        let cfg = QuickIndexConfig {
+            enabled: true,
+            ..Default::default()
+        };
 
         let sum1 = QuickIndexDb::reconcile(&conn, &cfg, &[root.clone()], None)?;
         assert!(sum1.indexed_or_updated >= 2);
@@ -1370,7 +1371,10 @@ mod tests {
 
         let db_path = test_dir.join(QUICK_INDEX_DB_NAME);
         let conn = Arc::new(Mutex::new(QuickIndexDb::open_writer(&db_path)?));
-        let cfg = QuickIndexConfig::default();
+        let cfg = QuickIndexConfig {
+            enabled: true,
+            ..Default::default()
+        };
 
         QuickIndexDb::reconcile(&conn, &cfg, &[root], None)?;
 
@@ -1387,5 +1391,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&test_dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_default_disabled_and_manual_drives() {
+        let default_cfg = QuickIndexConfig::default();
+        assert!(!default_cfg.enabled);
+        assert!(QuickIndexDb::resolve_scan_roots(&default_cfg).is_empty());
+
+        let manual_cfg = QuickIndexConfig {
+            enabled: true,
+            system_whitelist: Vec::new(),
+            included_drives: Vec::new(),
+            ..Default::default()
+        };
+        assert!(
+            QuickIndexDb::resolve_scan_roots(&manual_cfg).is_empty(),
+            "empty included_drives should not auto-include fixed data drives"
+        );
     }
 }

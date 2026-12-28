@@ -327,7 +327,7 @@
                     <p class="nature-settings-hint">{{ t("localSpace.quickSearchTip") }}</p>
                   </div>
                   <ToggleSwitch
-                    :modelValue="quickIndexStatus?.config.enabled ?? true"
+                    :modelValue="quickIndexStatus?.config.enabled ?? false"
                     :disabled="!quickIndexStatus"
                     class="shrink-0"
                     @update:modelValue="toggleQuickIndexEnabled"
@@ -448,20 +448,9 @@
 
           <!-- ==================== 2. 快捷键设置 (分二级Menu: 系统 / 插件，插件下使用手风琴组件) ==================== -->
           <div v-show="activeTab === 'shortcuts'" class="space-y-4 text-sm font-sans">
-            <!-- 二级导航 Menu: 插件 / 系统 (大圆角分段胶囊) -->
+            <!-- 二级导航 Menu: 系统 / 插件 (大圆角分段胶囊) -->
             <div class="flex items-center justify-center pb-1">
               <div class="max-w-[280px] w-full p-1 rounded-2xl bg-black/[0.04] dark:bg-white/[0.05] border border-black/[0.03] dark:border-white/[0.06] flex space-x-1 shadow-inner">
-                <button
-                  type="button"
-                  @click="shortcutCategory = 'plugins'"
-                  class="flex-1 flex items-center justify-center space-x-1.5 py-1.5 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer"
-                  :class="shortcutCategory === 'plugins'
-                    ? 'bg-white dark:bg-slate-800 text-primary shadow-xs font-semibold'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'"
-                >
-                  <Blocks :size="14" />
-                  <span>{{ t("settingsExt.pluginShortcuts") }}</span>
-                </button>
                 <button
                   type="button"
                   @click="shortcutCategory = 'system'"
@@ -472,6 +461,17 @@
                 >
                   <Sliders :size="14" />
                   <span>{{ t("settingsExt.systemShortcuts") }}</span>
+                </button>
+                <button
+                  type="button"
+                  @click="shortcutCategory = 'plugins'"
+                  class="flex-1 flex items-center justify-center space-x-1.5 py-1.5 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer"
+                  :class="shortcutCategory === 'plugins'
+                    ? 'bg-white dark:bg-slate-800 text-primary shadow-xs font-semibold'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'"
+                >
+                  <Blocks :size="14" />
+                  <span>{{ t("settingsExt.pluginShortcuts") }}</span>
                 </button>
               </div>
             </div>
@@ -627,6 +627,55 @@
 
             <!-- 二级视图 B：系统通用快捷键 -->
             <div v-show="shortcutCategory === 'system'" class="space-y-3">
+              <!-- 极简快传小窗全局快捷键 -->
+              <div class="p-4 rounded-2xl bg-white/70 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 backdrop-blur-xs space-y-3">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <div class="text-sm font-medium text-slate-800 dark:text-slate-100">
+                      {{ t("settingsExt.miniWindowShortcutTitle") }}
+                    </div>
+                    <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {{ t("settingsExt.miniWindowShortcutDesc") }}
+                    </div>
+                  </div>
+                  <div class="flex items-center space-x-2.5 shrink-0">
+                    <Tag
+                      :severity="fn.system.miniWindowHotkey ? 'success' : 'secondary'"
+                      :value="fn.system.miniWindowHotkey || t('settingsExt.notSet')"
+                      class="font-mono text-xs font-semibold px-2.5 py-0.5 rounded-full"
+                    />
+                    <ToggleSwitch
+                      :modelValue="!!fn.system.miniWindowHotkey"
+                      @update:modelValue="toggleMiniWindowHotkeyEnabled"
+                    />
+                  </div>
+                </div>
+                <div class="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-700/50">
+                  <div class="text-xs text-slate-500 dark:text-slate-400">
+                    {{ t("settingsExt.defaultShortcut") }}<span class="font-mono font-medium text-slate-700 dark:text-slate-300">Ctrl+`</span>
+                  </div>
+                  <div class="flex items-center space-x-2">
+                    <Button
+                      v-if="fn.system.miniWindowHotkey !== 'Ctrl+`'"
+                      :label="t('settingsExt.resetDefaultShortcut')"
+                      severity="secondary"
+                      text
+                      size="small"
+                      class="text-xs py-1.5 px-2.5 rounded-xl font-normal"
+                      @click="resetMiniWindowHotkey"
+                    />
+                    <Button
+                      :label="t('settingsExt.customShortcut')"
+                      severity="secondary"
+                      outlined
+                      size="small"
+                      class="text-xs py-1.5 px-3 rounded-xl font-normal"
+                      @click="openMiniWindowHotkeyEditor"
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div class="space-y-2 text-xs">
                 <div class="flex items-center justify-between p-3.5 rounded-2xl bg-white/60 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 backdrop-blur-xs">
                   <div>
@@ -1482,7 +1531,7 @@ watch(activeTab, (tab) => {
     props.fn.system.fetchAuxTools();
   }
 }, { flush: "post" });
-const shortcutCategory = ref<"plugins" | "system">("plugins");
+const shortcutCategory = ref<"plugins" | "system">("system");
 const expandedPluginIds = ref<string[]>(["com.lanmesh.screenshot"]);
 
 const tabOptions = computed(() => [
@@ -1540,20 +1589,19 @@ async function toggleQuickSystemScope(key: string) {
 }
 
 function isQuickDriveChecked(drv: string) {
-  if (!quickIndexStatus.value) return true;
+  if (!quickIndexStatus.value) return false;
   const list = quickIndexStatus.value.config.included_drives;
-  if (!list || list.length === 0) return true;
+  if (!list || list.length === 0) return false;
   return list.some((d) => d.toLowerCase() === drv.toLowerCase());
 }
 
 async function toggleQuickDrive(drv: string) {
   if (!quickIndexStatus.value) return;
-  const all = quickIndexStatus.value.available_drives;
-  const currList = quickIndexStatus.value.config.included_drives;
-  const nextSet = new Set(currList.length === 0 ? all : currList);
-  if (nextSet.has(drv)) nextSet.delete(drv);
-  else nextSet.add(drv);
-  const nextArr = nextSet.size === all.length ? [] : Array.from(nextSet);
+  const currList = quickIndexStatus.value.config.included_drives || [];
+  const exists = currList.some((d) => d.toLowerCase() === drv.toLowerCase());
+  const nextArr = exists
+    ? currList.filter((d) => d.toLowerCase() !== drv.toLowerCase())
+    : [...currList, drv];
   await saveQuickIndexConfig({
     ...quickIndexStatus.value.config,
     included_drives: nextArr,
@@ -1624,7 +1672,11 @@ const customHotkeyDialogVisible = ref(false);
 const customHotkeyInput = ref("");
 const isTestingScreenshot = ref(false);
 const isCheckingUpdate = ref(false);
-const editingHotkeyTarget = ref<{ pluginId: string; hotkeyId: string; title: string } | null>(null);
+const editingHotkeyTarget = ref<
+  | { kind: "plugin"; pluginId: string; hotkeyId: string; title: string }
+  | { kind: "mini_window"; title: string }
+  | null
+>(null);
 
 const handleCheckUpdate = async () => {
   isCheckingUpdate.value = true;
@@ -1644,9 +1696,57 @@ const handleCheckUpdate = async () => {
 };
 
 const openHotkeyEditor = (pluginId: string, hotkeyId: string, title: string, currentVal?: string | null) => {
-  editingHotkeyTarget.value = { pluginId, hotkeyId, title };
+  editingHotkeyTarget.value = { kind: "plugin", pluginId, hotkeyId, title };
   customHotkeyInput.value = currentVal && currentVal !== "禁用" ? currentVal : "";
   customHotkeyDialogVisible.value = true;
+};
+
+const openMiniWindowHotkeyEditor = () => {
+  editingHotkeyTarget.value = {
+    kind: "mini_window",
+    title: t("settingsExt.miniWindowShortcutTitle"),
+  };
+  customHotkeyInput.value = props.fn.system.miniWindowHotkey || "";
+  customHotkeyDialogVisible.value = true;
+};
+
+const toggleMiniWindowHotkeyEnabled = async (enabled: boolean) => {
+  const next = enabled ? (props.fn.system.miniWindowHotkey || "Ctrl+`") : "";
+  const ok = await props.fn.system.updateMiniWindowHotkey(next, props.fn.devices.localDevice.endpoint);
+  if (ok) {
+    toast.add({
+      severity: "success",
+      summary: t("settingsExt.toastHotkeyUpdated"),
+      detail: `${t("settingsExt.miniWindowShortcutTitle")}: ${next || t("settingsExt.toastCleared")}`,
+      life: 2500,
+    });
+  } else {
+    toast.add({
+      severity: "error",
+      summary: t("settingsExt.toastUpdateFailed"),
+      detail: t("settingsExt.toastHotkeyConflictOs"),
+      life: 3000,
+    });
+  }
+};
+
+const resetMiniWindowHotkey = async () => {
+  const ok = await props.fn.system.updateMiniWindowHotkey("Ctrl+`", props.fn.devices.localDevice.endpoint);
+  if (ok) {
+    toast.add({
+      severity: "success",
+      summary: t("settingsExt.toastHotkeyUpdated"),
+      detail: `${t("settingsExt.miniWindowShortcutTitle")}: Ctrl+\``,
+      life: 2500,
+    });
+  } else {
+    toast.add({
+      severity: "error",
+      summary: t("settingsExt.toastUpdateFailed"),
+      detail: t("settingsExt.toastHotkeyConflictOs"),
+      life: 3000,
+    });
+  }
 };
 
 const toggleHotkeyEnabled = async (pluginId: string, hotkeyId: string, enabled: boolean, currentKey?: string | null) => {
@@ -1709,10 +1809,39 @@ const handleKeyCapture = (e: KeyboardEvent) => {
   if (e.metaKey) parts.push("Win");
 
   let key = e.key;
-  if (key === " ") key = "Space";
+  if (e.code === "Backquote" || key === "`" || key === "~" || key === "·") {
+    key = "`";
+  } else if (key === "Process" || key === "Unidentified") {
+    if (e.code.startsWith("Key") && e.code.length === 4) {
+      key = e.code.slice(3).toUpperCase();
+    } else if (e.code.startsWith("Digit") && e.code.length === 6) {
+      key = e.code.slice(5);
+    } else if (/^F\d{1,2}$/.test(e.code)) {
+      key = e.code;
+    } else {
+      const codeMap: Record<string, string> = {
+        Space: "Space",
+        Escape: "Esc",
+        Tab: "Tab",
+        Minus: "-",
+        Equal: "=",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Backslash: "\\",
+        Semicolon: ";",
+        Quote: "'",
+        Comma: ",",
+        Period: ".",
+        Slash: "/",
+      };
+      key = codeMap[e.code] || "";
+    }
+  } else if (key === " ") key = "Space";
   else if (key === "PrintScreen" || key === "Snapshot") key = "PrintScreen";
   else if (key === "Escape") key = "Esc";
   else if (key.length === 1) key = key.toUpperCase();
+
+  if (!key) return;
 
   parts.push(key);
   customHotkeyInput.value = parts.join("+");
@@ -1720,15 +1849,18 @@ const handleKeyCapture = (e: KeyboardEvent) => {
 
 const applyCustomHotkey = async () => {
   if (!editingHotkeyTarget.value) return;
-  const { pluginId, hotkeyId, title } = editingHotkeyTarget.value;
+  const target = editingHotkeyTarget.value;
   const trimmed = customHotkeyInput.value.trim();
-  const ok = await props.fn.plugin.updateHotkey(pluginId, hotkeyId, true, trimmed || null);
+  const ok =
+    target.kind === "mini_window"
+      ? await props.fn.system.updateMiniWindowHotkey(trimmed, props.fn.devices.localDevice.endpoint)
+      : await props.fn.plugin.updateHotkey(target.pluginId, target.hotkeyId, true, trimmed || null);
   if (ok) {
     customHotkeyDialogVisible.value = false;
     toast.add({
       severity: "success",
       summary: t("settingsExt.toastHotkeyUpdated"),
-      detail: `${title}: ${trimmed || t("settingsExt.toastCleared")}`,
+      detail: `${target.title}: ${trimmed || t("settingsExt.toastCleared")}`,
       life: 2500,
     });
   } else {

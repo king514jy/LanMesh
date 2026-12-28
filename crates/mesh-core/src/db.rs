@@ -700,18 +700,35 @@ impl MeshDatabase {
         }
     }
 
+    /// 将标准化目录路径还原为当前操作系统的原生路径格式（Unix/macOS 下将 `\` 转为 `/`）
+    pub fn dir_path_to_native(norm_dir: &str) -> String {
+        #[cfg(unix)]
+        {
+            if norm_dir.is_empty() {
+                "/".to_string()
+            } else {
+                norm_dir.replace('\\', "/")
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            norm_dir.to_string()
+        }
+    }
+
     /// 批量读取指定目录前缀下已索引文件的 (file_size, modified_at, thumbnail_file)，用于增量秒级扫描跳过未变更文件
     pub fn get_existing_files_meta(
         conn: &Connection,
         dir_prefix: &str,
     ) -> Result<std::collections::HashMap<String, (u64, i64, Option<String>)>> {
-        let norm = dir_prefix.replace('/', "\\");
-        let trimmed = norm.trim_end_matches('\\');
-        let like_pattern = format!("{}\\%", trimmed);
+        let norm_bs = Self::normalize_dir_path(dir_prefix);
+        let like_bs = format!("{}\\%", norm_bs);
+        let norm_fs = dir_prefix.replace('\\', "/").trim_end_matches('/').to_string();
+        let like_fs = format!("{}/%", norm_fs);
         let mut stmt = conn.prepare(
-            "SELECT file_path, file_size, modified_at, thumbnail_file FROM files WHERE file_path LIKE ?1 OR file_path = ?2",
+            "SELECT file_path, file_size, modified_at, thumbnail_file FROM files WHERE file_path LIKE ?1 OR file_path = ?2 OR file_path LIKE ?3 OR file_path = ?4",
         )?;
-        let rows = stmt.query_map(params![like_pattern, trimmed], |row| {
+        let rows = stmt.query_map(params![like_bs, norm_bs, like_fs, norm_fs], |row| {
             let path: String = row.get(0)?;
             let size: i64 = row.get(1)?;
             let modified: i64 = row.get(2)?;
@@ -1402,30 +1419,32 @@ impl MeshDatabase {
         if norm.is_empty() {
             return Ok(0);
         }
-        let like_pattern = format!("{}\\%", norm);
+        let like_bs = format!("{}\\%", norm);
+        let norm_fs = norm.replace('\\', "/");
+        let like_fs = format!("{}/%", norm_fs);
 
         let hashes: Vec<String> = {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT file_hash FROM files WHERE parent_dir = ?1 OR file_path LIKE ?2 OR file_path = ?1",
+                "SELECT DISTINCT file_hash FROM files WHERE parent_dir = ?1 OR parent_dir LIKE ?2 OR file_path LIKE ?2 OR file_path = ?1 OR file_path LIKE ?3 OR file_path = ?4",
             )?;
-            let rows = stmt.query_map(params![norm, like_pattern], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![norm, like_bs, like_fs, norm_fs], |r| r.get::<_, String>(0))?;
             rows.flatten().collect()
         };
 
         let _ = conn.execute_batch("BEGIN IMMEDIATE;");
         let removed = conn
             .execute(
-                "DELETE FROM files WHERE parent_dir = ?1 OR file_path LIKE ?2 OR file_path = ?1",
-                params![norm, like_pattern],
+                "DELETE FROM files WHERE parent_dir = ?1 OR parent_dir LIKE ?2 OR file_path LIKE ?2 OR file_path = ?1 OR file_path LIKE ?3 OR file_path = ?4",
+                params![norm, like_bs, like_fs, norm_fs],
             )
             .unwrap_or(0);
         let _ = conn.execute(
-            "DELETE FROM files_fts WHERE file_path LIKE ?1 OR file_path = ?2",
-            params![like_pattern, norm],
+            "DELETE FROM files_fts WHERE file_path LIKE ?1 OR file_path = ?2 OR file_path LIKE ?3 OR file_path = ?4",
+            params![like_bs, norm, like_fs, norm_fs],
         );
         let _ = conn.execute(
             "DELETE FROM directories WHERE dir_path = ?1 OR dir_path LIKE ?2",
-            params![norm, like_pattern],
+            params![norm, like_bs],
         );
         for h in hashes {
             Self::mark_hash_if_orphaned(conn, &h);
@@ -3254,5 +3273,46 @@ mod tests {
         assert!(!mutex.is_poisoned());
         // Subsequent normal lock should succeed without Err(PoisonError)
         assert!(mutex.lock().is_ok());
+    }
+
+    #[test]
+    fn test_unix_paths_existing_meta_and_remove_directory_tree() {
+        let conn = MeshDatabase::open_in_memory().unwrap();
+
+        MeshDatabase::upsert_file(
+            &conn,
+            "hash_a",
+            "/Users/hamburger/Documents/a.txt",
+            "a.txt",
+            128,
+            "text/plain",
+            1700000000000,
+            None,
+        )
+        .unwrap();
+        MeshDatabase::upsert_file(
+            &conn,
+            "hash_b",
+            "/Users/hamburger/Documents/sub/b.txt",
+            "b.txt",
+            256,
+            "text/plain",
+            1700000000001,
+            None,
+        )
+        .unwrap();
+
+        let meta = MeshDatabase::get_existing_files_meta(&conn, "/Users/hamburger/Documents").unwrap();
+        assert_eq!(meta.len(), 2);
+        assert!(meta.contains_key("/Users/hamburger/Documents/a.txt"));
+        assert!(meta.contains_key("/Users/hamburger/Documents/sub/b.txt"));
+
+        // Removing with either forward-slash or normalized backslash path should remove the subtree
+        let removed = MeshDatabase::remove_directory_tree(&conn, "\\Users\\hamburger\\Documents\\sub").unwrap();
+        assert_eq!(removed, 1);
+
+        let meta_after = MeshDatabase::get_existing_files_meta(&conn, "/Users/hamburger/Documents").unwrap();
+        assert_eq!(meta_after.len(), 1);
+        assert!(meta_after.contains_key("/Users/hamburger/Documents/a.txt"));
     }
 }

@@ -706,7 +706,29 @@ onMounted(async () => {
     },
     { immediate: true }
   );
+
+  // 5. 每次新开独立小窗时，清空上一次的发送列表与反馈，不默认继续显示之前发送的内容（进行中的传输除外）
+  if (!props.isModal) {
+    watch(
+      () => props.fn.window.capsuleMode,
+      (newMode, oldMode) => {
+        if (newMode === "hidden") {
+          resetForNewOpen();
+        } else if (newMode === "expanded" && oldMode === "hidden") {
+          resetForNewOpen();
+          void refreshPeers();
+        }
+      }
+    );
+  }
 });
+
+function resetForNewOpen() {
+  isHistoryVisible.value = false;
+  if (!isTransferring.value) {
+    clearPayload();
+  }
+}
 
 onUnmounted(() => {
   props.fn.ws.off("FileTransferProgress", handleWsProgress);

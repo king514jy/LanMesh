@@ -146,7 +146,8 @@ impl DirectoryScanner {
                     y();
                 }
             }
-            if !Path::new(&sub).exists() {
+            let native_sub = MeshDatabase::dir_path_to_native(&sub);
+            if !Path::new(&native_sub).exists() {
                 missing_subdirs.push(sub);
             }
         }

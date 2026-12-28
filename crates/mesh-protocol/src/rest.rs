@@ -365,6 +365,10 @@ fn default_tray_click_action() -> String {
     "main".to_string()
 }
 
+fn default_mini_window_hotkey() -> String {
+    "Ctrl+`".to_string()
+}
+
 /// System configuration update request (port, name, thumbnail directory, autostart, auto restart)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemConfigUpdateReq {
@@ -376,6 +380,7 @@ pub struct SystemConfigUpdateReq {
     pub screenshot_hotkey: Option<String>,
     pub receive_mode: Option<String>,
     pub tray_click_action: Option<String>,
+    pub mini_window_hotkey: Option<String>,
     pub enable_compute: Option<bool>,
     pub drag_sensing_enabled: Option<bool>,
     #[serde(default = "default_true")]
@@ -407,6 +412,8 @@ pub struct SystemConfigResponse {
     pub receive_mode: String,
     #[serde(default = "default_tray_click_action")]
     pub tray_click_action: String,
+    #[serde(default = "default_mini_window_hotkey")]
+    pub mini_window_hotkey: String,
     #[serde(default = "default_true")]
     pub drag_sensing_enabled: bool,
     #[serde(default)]
@@ -1244,12 +1251,12 @@ pub struct InspectPathsResponse {
 /// Configuration for local lightweight quick filename index (Everything-style)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuickIndexConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     /// System drive whitelist keys: "desktop", "documents", "downloads", "pictures", "videos", "music"
     #[serde(default = "default_quick_system_whitelist")]
     pub system_whitelist: Vec<String>,
-    /// Data drives to include (e.g. ["D:\\", "E:\\"]); empty means all non-system fixed drives
+    /// Data drives to include (e.g. ["D:\\", "E:\\"]); empty means no data drives are included (manual opt-in)
     #[serde(default)]
     pub included_drives: Vec<String>,
     /// Custom excluded directory paths
@@ -1274,7 +1281,7 @@ fn default_quick_max_depth() -> usize {
 impl Default for QuickIndexConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             system_whitelist: default_quick_system_whitelist(),
             included_drives: Vec::new(),
             exclude_dirs: Vec::new(),

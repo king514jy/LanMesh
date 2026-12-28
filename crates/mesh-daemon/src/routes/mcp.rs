@@ -1677,11 +1677,42 @@ async fn tool_invoke_plugin(state: &DaemonState, args: &Value) -> Result<Value, 
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
 
-    // 0. 实时联动动作：直接向当前已打开的插件窗口推送调色配方，无需传文件路径
+    // 0. 实时联动动作：兼容旧版 apply_to_active_window，或由插件 manifest.toml 通用声明 live_endpoint 直连活跃窗口
     if action_id == "apply_to_active_window" {
         return state
             .plugin_manager
             .push_recipe_to_active_session(plugin_id, session_id, &params)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let live_action_meta = state
+        .plugin_manager
+        .list_agent_plugins()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        .and_then(|p| p.agent)
+        .and_then(|a| a.actions.into_iter().find(|act| act.id == action_id));
+    if let Some(ep) = live_action_meta
+        .as_ref()
+        .and_then(|act| act.live_endpoint.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ep.starts_with('/') || ep.contains("..") || ep.contains("://") {
+            return Err(format!("安全策略拦截：非法的插件 live_endpoint '{}'", ep));
+        }
+        let method = live_action_meta
+            .as_ref()
+            .and_then(|act| act.live_method.as_deref())
+            .unwrap_or("POST");
+        let body_opt = if method.eq_ignore_ascii_case("GET") {
+            None
+        } else {
+            Some(&params)
+        };
+        return state
+            .plugin_manager
+            .invoke_active_session_endpoint(plugin_id, session_id, method, ep, body_opt)
             .await
             .map_err(|e| e.to_string());
     }
