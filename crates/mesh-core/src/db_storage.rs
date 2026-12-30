@@ -881,6 +881,8 @@ mod tests {
             server_mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
             is_readonly: false,
             is_enabled: true,
+            allow_index_search: true,
+            allow_mcp_read: true,
             bind_interface: "auto".to_string(),
             status: "active".to_string(),
             last_error: None,

@@ -642,3 +642,148 @@ fn parse_exif_datetime(s: &str) -> Option<i64> {
     let local_dt = Local.from_local_datetime(&dt).earliest()?;
     Some(local_dt.timestamp_millis())
 }
+
+/// 计算 64-bit 差异感知哈希 (dHash)：将图片缩放为 9x8 灰度图，比较相邻像素亮度梯度
+pub fn compute_dhash_from_image(img: &DynamicImage) -> i64 {
+    let gray = img
+        .grayscale()
+        .resize_exact(9, 8, image::imageops::FilterType::Triangle)
+        .to_luma8();
+    let mut bits: u64 = 0;
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let left = gray.get_pixel(x, y)[0];
+            let right = gray.get_pixel(x + 1, y)[0];
+            if left > right {
+                bits |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    bits as i64
+}
+
+/// 从图片文件（或轻量缩略图）计算 64-bit dHash
+pub fn compute_dhash_from_path(path: &Path) -> Option<i64> {
+    let img = image::open(path).ok()?;
+    Some(compute_dhash_from_image(&img))
+}
+
+/// 计算两个 64-bit dHash 的汉明距离（越小越相似，<=10 通常为同构图/连拍）
+#[inline]
+pub fn dhash_hamming_distance(a: i64, b: i64) -> u32 {
+    ((a as u64) ^ (b as u64)).count_ones()
+}
+
+/// 离线逆地理编码：根据 GPS 经纬度匹配中国主要城市及热门景区线索（零外网依赖）
+pub fn resolve_offline_location_hint(lat: f64, lon: f64) -> Option<String> {
+    if !lat.is_finite() || !lon.is_finite() || (lat.abs() < 1e-5 && lon.abs() < 1e-5) {
+        return None;
+    }
+
+    const PLACES: &[(&str, f64, f64, f64)] = &[
+        ("湖南·长沙", 28.2282, 112.9388, 65.0),
+        ("湖南·张家界", 29.1171, 110.4792, 55.0),
+        ("湖南·湘西凤凰", 27.9483, 109.5990, 45.0),
+        ("湖南·岳阳", 29.3571, 113.1289, 45.0),
+        ("湖南·株洲", 27.8274, 113.1339, 35.0),
+        ("湖南·湘潭", 27.8297, 112.9440, 35.0),
+        ("湖南·衡阳", 26.8936, 112.5720, 50.0),
+        ("四川·成都", 30.5728, 104.0668, 70.0),
+        ("四川·乐山峨眉山", 29.5521, 103.4844, 45.0),
+        ("四川·九寨沟", 33.2600, 103.9186, 55.0),
+        ("四川·绵阳", 31.4675, 104.6796, 50.0),
+        ("四川·宜宾", 28.7518, 104.6433, 50.0),
+        ("重庆", 29.5630, 106.5516, 75.0),
+        ("北京", 39.9042, 116.4074, 75.0),
+        ("上海", 31.2304, 121.4737, 65.0),
+        ("天津", 39.0842, 117.2009, 55.0),
+        ("广东·广州", 23.1291, 113.2644, 60.0),
+        ("广东·深圳", 22.5431, 114.0579, 45.0),
+        ("广东·珠海", 22.2710, 113.5767, 40.0),
+        ("广东·佛山", 23.0215, 113.1214, 35.0),
+        ("广东·东莞", 23.0207, 113.7518, 35.0),
+        ("广东·惠州", 23.1115, 114.4162, 50.0),
+        ("浙江·杭州", 30.2741, 120.1551, 60.0),
+        ("浙江·宁波", 29.8683, 121.5440, 55.0),
+        ("浙江·温州", 27.9943, 120.6994, 55.0),
+        ("江苏·南京", 32.0603, 118.7969, 60.0),
+        ("江苏·苏州", 31.2989, 120.5853, 50.0),
+        ("江苏·无锡", 31.4912, 120.3119, 40.0),
+        ("湖北·武汉", 30.5928, 114.3055, 65.0),
+        ("陕西·西安", 34.3416, 108.9398, 65.0),
+        ("福建·厦门", 24.4798, 118.0894, 45.0),
+        ("福建·福州", 26.0745, 119.2965, 55.0),
+        ("福建·泉州", 24.8741, 118.6757, 45.0),
+        ("海南·三亚", 18.2528, 109.5120, 55.0),
+        ("海南·海口", 20.0440, 110.1983, 50.0),
+        ("云南·昆明", 25.0389, 102.7183, 65.0),
+        ("云南·丽江", 26.8550, 100.2277, 55.0),
+        ("云南·大理", 25.6065, 100.2676, 55.0),
+        ("广西·桂林", 25.2736, 110.2900, 60.0),
+        ("广西·南宁", 22.8170, 108.3665, 60.0),
+        ("山东·青岛", 36.0671, 120.3826, 60.0),
+        ("山东·济南", 36.6512, 117.1201, 60.0),
+        ("辽宁·大连", 38.9140, 121.6147, 60.0),
+        ("辽宁·沈阳", 41.8057, 123.4315, 65.0),
+        ("黑龙江·哈尔滨", 45.8038, 126.5350, 70.0),
+        ("吉林·长春", 43.8171, 125.3235, 65.0),
+        ("河南·郑州", 34.7466, 113.6254, 65.0),
+        ("安徽·合肥", 31.8206, 117.2272, 60.0),
+        ("江西·南昌", 28.6829, 115.8582, 60.0),
+        ("贵州·贵阳", 26.6470, 106.6302, 60.0),
+        ("西藏·拉萨", 29.6500, 91.1000, 70.0),
+        ("新疆·乌鲁木齐", 43.8256, 87.6168, 75.0),
+        ("甘肃·兰州", 36.0611, 103.8343, 60.0),
+        ("宁夏·银川", 38.4872, 106.2309, 55.0),
+        ("青海·西宁", 36.6171, 101.7782, 55.0),
+        ("内蒙古·呼和浩特", 40.8414, 111.7519, 65.0),
+        ("山西·太原", 37.8706, 112.5489, 60.0),
+        ("河北·石家庄", 38.0428, 114.5149, 60.0),
+        ("香港", 22.3193, 114.1694, 35.0),
+        ("澳门", 22.1987, 113.5439, 20.0),
+        ("台湾·台北", 25.0330, 121.5654, 45.0),
+    ];
+
+    let mut best: Option<(&str, f64)> = None;
+    for &(label, clat, clon, radius_km) in PLACES {
+        let dlat = (lat - clat) * 111.0;
+        let dlon = (lon - clon) * 111.0 * clat.to_radians().cos();
+        let dist = (dlat * dlat + dlon * dlon).sqrt();
+        if dist <= radius_km {
+            if best.map(|(_, d)| dist < d).unwrap_or(true) {
+                best = Some((label, dist));
+            }
+        }
+    }
+    best.map(|(label, _)| label.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dhash_identical_and_distance() {
+        let mut img = image::RgbImage::new(32, 32);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 8) as u8, (y * 6) as u8, 120]);
+        }
+        let d1 = compute_dhash_from_image(&DynamicImage::ImageRgb8(img.clone()));
+        let d2 = compute_dhash_from_image(&DynamicImage::ImageRgb8(img));
+        assert_eq!(d1, d2);
+        assert_eq!(dhash_hamming_distance(d1, d2), 0);
+    }
+
+    #[test]
+    fn test_offline_location_hint() {
+        assert_eq!(
+            resolve_offline_location_hint(28.19, 112.96).as_deref(),
+            Some("湖南·长沙")
+        );
+        assert_eq!(
+            resolve_offline_location_hint(30.67, 104.06).as_deref(),
+            Some("四川·成都")
+        );
+        assert_eq!(resolve_offline_location_hint(0.0, -150.0), None);
+    }
+}

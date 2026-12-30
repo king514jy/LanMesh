@@ -1164,7 +1164,8 @@ pub async fn run_daemon(
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([axum::http::HeaderName::from_static("mcp-session-id")]);
 
     let api_router = routes::create_api_router(state_arc.clone());
     let app = Router::new()

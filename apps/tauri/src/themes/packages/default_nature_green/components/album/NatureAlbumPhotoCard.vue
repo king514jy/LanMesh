@@ -76,6 +76,29 @@
       </div>
     </div>
 
+    <!-- 左下角：连拍组堆叠/备选角标（点击打开同屏对比弹窗） -->
+    <button
+      v-if="burstInfo && burstInfo.member_count >= 2"
+      type="button"
+      class="absolute bottom-2 left-2 z-20 px-1.5 py-0.5 rounded-md text-[10px] font-semibold shadow-sm flex items-center space-x-1 transition-transform hover:scale-105"
+      :class="
+        burstInfo.role === 'primary'
+          ? 'bg-amber-500/90 text-white'
+          : 'bg-black/65 backdrop-blur-xs text-slate-100 border border-white/25'
+      "
+      :title="
+        burstInfo.role === 'primary'
+          ? `连拍精选（共 ${burstInfo.member_count} 张，点击对比）`
+          : `连拍备选${burstInfo.alt_index}（点击对比）`
+      "
+      @click.stop="burstContext?.openBurstModal(burstInfo.group_id)"
+      @dblclick.stop
+    >
+      <Layers :size="10" />
+      <span v-if="burstInfo.role === 'primary'">精选 ×{{ burstInfo.member_count }}</span>
+      <span v-else>备选{{ burstInfo.alt_index }}</span>
+    </button>
+
     <!-- 底部悬浮渐变遮罩：文件名、真实拍摄日期与 EXIF 摄影参数 -->
     <div
       class="absolute inset-x-0 bottom-0 p-2.5 pt-6 bg-gradient-to-t from-black/90 via-black/55 to-transparent opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 flex flex-col justify-end z-10"
@@ -103,8 +126,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from "vue";
-import { Check, Play, Image as ImageIcon, MapPin } from "lucide-vue-next";
+import { ref, computed, watch, inject, onUnmounted } from "vue";
+import { Check, Play, Image as ImageIcon, MapPin, Layers } from "lucide-vue-next";
 import { t } from "../../../../../core/i18n";
 import type { FileItemModel } from "../../../../../core/types";
 import { formatBytes } from "../../../../../core/utils/format";
@@ -135,6 +158,19 @@ const emit = defineEmits<{
   (e: "contextmenu", ev: MouseEvent, file: FileItemModel): void;
   (e: "imageLoad", ev: Event, file: FileItemModel): void;
 }>();
+
+const burstContext = inject<{
+  getBurstInfo: (hash?: string) => {
+    group_id: string;
+    role: "primary" | "alternate";
+    alt_index: number;
+    primary_hash: string;
+    member_count: number;
+  } | null;
+  openBurstModal: (groupId: string) => void;
+} | null>("albumBurstContext", null);
+
+const burstInfo = computed(() => burstContext?.getBurstInfo(props.file.hash) || null);
 
 const imgFailed = ref(false);
 const retryCount = ref(0);

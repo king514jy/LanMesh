@@ -2,7 +2,7 @@
 ; Automatically compiled by build.ps1 / build.bat
 
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.6"
+#define MyAppVersion "0.1.7"
 #endif
 
 #ifndef AppDistDir

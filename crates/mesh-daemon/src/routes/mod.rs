@@ -88,6 +88,9 @@ pub fn create_api_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/kb/agentic_status", get(kb::get_agentic_kb_status_handler))
         .route("/api/v1/kb/agentic_trigger", post(kb::trigger_agentic_kb_handler))
         .route("/api/v1/kb/agentic/toggle", post(kb::toggle_agentic_kb_handler))
+        .route("/api/v1/kb/burst-groups/query", post(kb::query_burst_groups_handler))
+        .route("/api/v1/kb/burst-groups/set-primary", post(kb::set_burst_primary_handler))
+        .route("/api/v1/kb/burst-groups/clean-alternates", post(kb::clean_burst_alternates_handler))
         .route("/api/v1/kb/open-in-app", post(kb_bridge::open_in_app_api_handler))
         // Local HTML Preview Gallery & Deep-Link Bridge (WorkBuddy Safe Preview & Buddy App iframe)
         .route("/open", get(kb_bridge::open_item_html_handler))
@@ -217,7 +220,14 @@ pub fn create_api_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/ai/faces/:id/avatar", get(faces::get_face_avatar_handler))
         // Standard MCP Gateway & WorkBuddy One-Click Integration
-        .route("/mcp", post(mcp::mcp_rpc_handler))
+        .route(
+            "/mcp",
+            post(mcp::mcp_rpc_handler)
+                .get(mcp::mcp_sse_stream_handler)
+                .delete(mcp::mcp_delete_session_handler),
+        )
+        .route("/mcp/sse", get(mcp::mcp_legacy_sse_handler))
+        .route("/mcp/messages", post(mcp::mcp_legacy_messages_handler))
         .route("/api/v1/mcp/workbuddy/status", get(mcp::get_workbuddy_status_handler))
         .route("/api/v1/mcp/workbuddy/install", post(mcp::install_workbuddy_plugin_handler))
         // High-Performance Plugin Engine & Marketplace & Hosted Window Bridge

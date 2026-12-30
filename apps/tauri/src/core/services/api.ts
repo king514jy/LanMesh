@@ -1563,6 +1563,97 @@ export class ApiService {
     return null;
   }
 
+  public static async queryBurstGroups(
+    fileHashes: string[],
+    customBaseUrl?: string
+  ): Promise<{
+    groups_by_hash: Record<
+      string,
+      {
+        group_id: string;
+        role: "primary" | "alternate";
+        alt_index: number;
+        primary_hash: string;
+        member_count: number;
+        diff_note?: string | null;
+      }
+    >;
+    groups: Record<
+      string,
+      {
+        group_id: string;
+        group_type: string;
+        primary_hash: string;
+        member_count: number;
+        source: string;
+        members: Array<{
+          file_hash: string;
+          role: "primary" | "alternate";
+          alt_index: number;
+          taken_at?: number | null;
+          diff_note?: string | null;
+          file_name: string;
+          file_path: string;
+          size_bytes: number;
+          mount_id?: string | null;
+          title?: string | null;
+        }>;
+      }
+    >;
+  } | null> {
+    if (!fileHashes || fileHashes.length === 0) return null;
+    try {
+      const endpoint = customBaseUrl || this.baseUrl;
+      const res = await axios.post(
+        `${endpoint}/api/v1/kb/burst-groups/query`,
+        { file_hashes: fileHashes },
+        { timeout: 8000 }
+      );
+      if (res.data?.success && res.data?.data) return res.data.data;
+    } catch (e) {
+      console.warn("[ApiService] queryBurstGroups error:", e);
+    }
+    return null;
+  }
+
+  public static async setBurstGroupPrimary(
+    newPrimaryHash: string,
+    groupId?: string,
+    customBaseUrl?: string
+  ): Promise<boolean> {
+    try {
+      const endpoint = customBaseUrl || this.baseUrl;
+      const res = await axios.post(
+        `${endpoint}/api/v1/kb/burst-groups/set-primary`,
+        { new_primary_hash: newPrimaryHash, group_id: groupId },
+        { timeout: 10000 }
+      );
+      return !!res.data?.success;
+    } catch (e) {
+      console.warn("[ApiService] setBurstGroupPrimary error:", e);
+      return false;
+    }
+  }
+
+  public static async cleanBurstGroupAlternates(
+    groupId: string,
+    fileHashes?: string[],
+    customBaseUrl?: string
+  ): Promise<{ deleted_count: number; freed_bytes: number; deleted_hashes: string[] } | null> {
+    try {
+      const endpoint = customBaseUrl || this.baseUrl;
+      const res = await axios.post(
+        `${endpoint}/api/v1/kb/burst-groups/clean-alternates`,
+        { group_id: groupId, file_hashes: fileHashes },
+        { timeout: 15000 }
+      );
+      if (res.data?.success && res.data?.data) return res.data.data;
+    } catch (e) {
+      console.warn("[ApiService] cleanBurstGroupAlternates error:", e);
+    }
+    return null;
+  }
+
   public static async fetchKbCards(limit = 50, offset = 0, customBaseUrl?: string): Promise<any[]> {
     try {
       const endpoint = customBaseUrl || this.baseUrl;

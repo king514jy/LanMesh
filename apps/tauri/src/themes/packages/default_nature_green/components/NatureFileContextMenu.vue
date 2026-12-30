@@ -56,7 +56,7 @@ function resolvePluginPrimeIcon(icon?: string | null): string {
 }
 
 const emit = defineEmits<{
-  (e: "open", file: FileItemModel): void;
+  (e: "open", file: FileItemModel, contextFiles?: FileItemModel[]): void;
   (e: "send", file: FileItemModel): void;
   (e: "download", file: FileItemModel): void;
   (e: "delete", file: FileItemModel): void;
@@ -73,7 +73,7 @@ const cm = ref();
 const targetFile = ref<FileItemModel | null>(null);
 const menuItems = ref<any[]>([]);
 
-function buildDynamicMenuItems(file: FileItemModel) {
+function buildDynamicMenuItems(file: FileItemModel, burstGroupFiles?: FileItemModel[]) {
   const items: any[] = [];
 
   // A. 类型专属顶部插槽 (Specialized Actions Slot)
@@ -112,6 +112,14 @@ function buildDynamicMenuItems(file: FileItemModel) {
       icon: "pi pi-eye",
       command: () => emit("open", file),
     });
+
+    if (burstGroupFiles && burstGroupFiles.length >= 2) {
+      items.push({
+        label: `查看连拍 (${burstGroupFiles.length} 张)`,
+        icon: "pi pi-images",
+        command: () => emit("open", file, burstGroupFiles),
+      });
+    }
 
     if (isVideoFile(file.name, file.mime_type)) {
       items.push({
@@ -260,9 +268,9 @@ function buildDynamicMenuItems(file: FileItemModel) {
   return items;
 }
 
-function show(event: MouseEvent, file: FileItemModel) {
+function show(event: MouseEvent, file: FileItemModel, burstGroupFiles?: FileItemModel[]) {
   targetFile.value = file;
-  menuItems.value = buildDynamicMenuItems(file);
+  menuItems.value = buildDynamicMenuItems(file, burstGroupFiles);
   cm.value.show(event);
 }
 

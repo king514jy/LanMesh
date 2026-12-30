@@ -2265,7 +2265,31 @@ async fn serve_file_by_hash(
 
     let (path_str, file_name) = match file_info {
         Some(info) => info,
-        None => return StatusCode::NOT_FOUND.into_response(),
+        None => {
+            // 若本地 files 表未命中，回退查询远程挂载 mounted_files（支持 WebDAV/网盘照片在知识库“点击看原图”）
+            let mounted_opt: Option<(String, String)> = {
+                let core_conn = state.core_read_conn.lock().unwrap();
+                core_conn
+                    .query_row(
+                        "SELECT mount_id, relative_path FROM mounted_files WHERE virtual_hash = ?1 LIMIT 1",
+                        params![&hash],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok()
+            };
+            if let Some((mount_id, relative_path)) = mounted_opt {
+                return crate::routes::mounts::get_mount_raw_file(
+                    State(state),
+                    AxumPath(mount_id),
+                    Query(crate::routes::mounts::MountFileQuery {
+                        path: relative_path,
+                    }),
+                    headers,
+                )
+                .await;
+            }
+            return StatusCode::NOT_FOUND.into_response();
+        }
     };
 
     let file_path = PathBuf::from(path_str);

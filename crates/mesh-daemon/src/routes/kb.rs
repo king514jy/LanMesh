@@ -784,6 +784,275 @@ pub async fn toggle_agentic_kb_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BurstGroupsQueryRequest {
+    pub file_hashes: Vec<String>,
+}
+
+/// POST /api/v1/kb/burst-groups/query - 批量查询相册文件的连拍组信息与成员详情
+pub async fn query_burst_groups_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<BurstGroupsQueryRequest>,
+) -> Json<ApiResponse<serde_json::Value>> {
+    let conn = state.content_read_conn.lock().unwrap();
+    let map = match MeshDatabase::get_media_groups_map_for_hashes(&conn, &req.file_hashes) {
+        Ok(m) => m,
+        Err(e) => return Json(ApiResponse::err(500, format!("查询连拍组失败: {}", e))),
+    };
+
+    let mut groups_by_hash = serde_json::Map::new();
+    let mut unique_groups: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+
+    for (fh, (grp, member)) in &map {
+        groups_by_hash.insert(
+            fh.clone(),
+            serde_json::json!({
+                "group_id": grp.group_id,
+                "role": member.role,
+                "alt_index": member.alt_index,
+                "primary_hash": grp.primary_hash,
+                "member_count": grp.member_count,
+                "diff_note": member.diff_note,
+            }),
+        );
+
+        if !unique_groups.contains_key(&grp.group_id) {
+            let core_conn = state.core_read_conn.lock().unwrap();
+            let enriched_members: Vec<serde_json::Value> = grp
+                .members
+                .iter()
+                .map(|m| {
+                    let local_meta: Option<(String, String, i64)> = conn
+                        .query_row(
+                            "SELECT file_name, file_path, file_size FROM files WHERE file_hash = ?1 LIMIT 1",
+                            rusqlite::params![&m.file_hash],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .ok();
+                    let (file_name, file_path, size_bytes, mount_id) = match local_meta {
+                        Some((fnm, fp, sz)) => (fnm, fp, sz, None::<String>),
+                        None => {
+                            let mounted: Option<(String, String, String, i64)> = core_conn
+                                .query_row(
+                                    "SELECT mount_id, file_name, relative_path, file_size FROM mounted_files WHERE virtual_hash = ?1 LIMIT 1",
+                                    rusqlite::params![&m.file_hash],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                )
+                                .ok();
+                            match mounted {
+                                Some((mid, fnm, rp, sz)) => (fnm, rp, sz, Some(mid)),
+                                None => (String::new(), String::new(), 0, None),
+                            }
+                        }
+                    };
+                    let card_title: Option<String> = conn
+                        .query_row(
+                            "SELECT title FROM kb_document_cards WHERE file_hash = ?1",
+                            rusqlite::params![&m.file_hash],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    serde_json::json!({
+                        "file_hash": m.file_hash,
+                        "role": m.role,
+                        "alt_index": m.alt_index,
+                        "taken_at": m.taken_at,
+                        "diff_note": m.diff_note,
+                        "file_name": file_name,
+                        "file_path": file_path,
+                        "size_bytes": size_bytes,
+                        "mount_id": mount_id,
+                        "title": card_title,
+                    })
+                })
+                .collect();
+
+            unique_groups.insert(
+                grp.group_id.clone(),
+                serde_json::json!({
+                    "group_id": grp.group_id,
+                    "group_type": grp.group_type,
+                    "primary_hash": grp.primary_hash,
+                    "member_count": grp.member_count,
+                    "source": grp.source,
+                    "members": enriched_members,
+                }),
+            );
+        }
+    }
+
+    Json(ApiResponse::ok(serde_json::json!({
+        "groups_by_hash": groups_by_hash,
+        "groups": unique_groups,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetBurstPrimaryRequest {
+    pub group_id: Option<String>,
+    pub new_primary_hash: String,
+}
+
+/// POST /api/v1/kb/burst-groups/set-primary - 桌面相册一键切换连拍组唯一「精选」代表帧
+pub async fn set_burst_primary_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<SetBurstPrimaryRequest>,
+) -> Json<ApiResponse<serde_json::Value>> {
+    let new_primary = req.new_primary_hash.trim();
+    if new_primary.is_empty() {
+        return Json(ApiResponse::err(400, "new_primary_hash 不能为空".to_string()));
+    }
+    let gid_or_hash = req
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(new_primary);
+
+    let updated = {
+        let mut conn = mesh_core::lock_conn_safe(&state.content_conn);
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(e) => return Json(ApiResponse::err(500, format!("开启事务失败: {}", e))),
+        };
+        let grp = match MeshDatabase::set_media_group_primary(&tx, gid_or_hash, new_primary) {
+            Ok(g) => g,
+            Err(e) => return Json(ApiResponse::err(400, format!("切换代表帧失败: {}", e))),
+        };
+        if let Err(e) = tx.commit() {
+            return Json(ApiResponse::err(500, format!("提交事务失败: {}", e)));
+        }
+        grp
+    };
+
+    notify_kb_updated(state, "ui_burst_primary");
+    Json(ApiResponse::ok(serde_json::json!({
+        "updated": true,
+        "group": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CleanBurstAlternatesRequest {
+    pub group_id: String,
+    #[serde(default)]
+    pub file_hashes: Option<Vec<String>>,
+}
+
+/// POST /api/v1/kb/burst-groups/clean-alternates - 保留唯一「精选」，安全清理组内备选帧文件与索引
+pub async fn clean_burst_alternates_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<CleanBurstAlternatesRequest>,
+) -> Json<ApiResponse<serde_json::Value>> {
+    let group_id = req.group_id.trim();
+    if group_id.is_empty() {
+        return Json(ApiResponse::err(400, "group_id 不能为空".to_string()));
+    }
+
+    let shared_dirs = {
+        let conn = state.core_read_conn.lock().unwrap();
+        MeshDatabase::get_shared_directories(&conn).unwrap_or_default()
+    };
+    let canon_roots: Vec<std::path::PathBuf> = shared_dirs
+        .into_iter()
+        .map(|s| {
+            let p = std::path::PathBuf::from(&s);
+            std::fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+
+    let targets: Vec<(String, String, i64)> = {
+        let conn = state.content_read_conn.lock().unwrap();
+        let grp = match MeshDatabase::get_media_group_by_id(&conn, group_id) {
+            Ok(Some(g)) => g,
+            Ok(None) => return Json(ApiResponse::err(404, "未找到指定连拍组".to_string())),
+            Err(e) => return Json(ApiResponse::err(500, format!("查询连拍组失败: {}", e))),
+        };
+
+        let filter_set: Option<std::collections::HashSet<String>> = req
+            .file_hashes
+            .map(|list| list.into_iter().map(|s| s.trim().to_string()).collect());
+
+        let mut list = Vec::new();
+        for m in grp.members {
+            // 安全红线：绝不允许删除当前「精选」代表帧
+            if m.role != "alternate" {
+                continue;
+            }
+            if let Some(ref fs) = filter_set {
+                if !fs.contains(&m.file_hash) {
+                    continue;
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT file_path, file_size FROM files WHERE file_hash = ?1") {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![&m.file_hash], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for (fp, fsize) in rows.flatten() {
+                        list.push((m.file_hash.clone(), fp, fsize));
+                    }
+                }
+            }
+        }
+        list
+    };
+
+    if targets.is_empty() {
+        return Json(ApiResponse::err(400, "没有可清理的备选帧文件".to_string()));
+    }
+
+    let mut deleted_hashes: Vec<String> = Vec::new();
+    let mut freed_bytes: i64 = 0;
+    let mut failed: Vec<String> = Vec::new();
+
+    for (fh, raw_path, fsize) in targets {
+        if raw_path.contains("..") {
+            failed.push(format!("{}: 非法路径", raw_path));
+            continue;
+        }
+        let p = std::path::PathBuf::from(&raw_path);
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let in_shared = canon_roots.iter().any(|root| canon.starts_with(root));
+        if !in_shared {
+            failed.push(format!("{}: 不在已授权共享目录内", raw_path));
+            continue;
+        }
+        if canon.exists() {
+            if let Err(e) = std::fs::remove_file(&canon) {
+                failed.push(format!("{}: 删除失败 ({})", raw_path, e));
+                continue;
+            }
+        }
+        freed_bytes += fsize.max(0);
+        if !deleted_hashes.contains(&fh) {
+            deleted_hashes.push(fh);
+        }
+    }
+
+    if !deleted_hashes.is_empty() {
+        {
+            let mut conn = mesh_core::lock_conn_safe(&state.content_conn);
+            if let Ok(tx) = conn.transaction() {
+                for fh in &deleted_hashes {
+                    let _ = tx.execute("DELETE FROM files WHERE file_hash = ?1", rusqlite::params![fh]);
+                    let _ = tx.execute("DELETE FROM photo_metadata WHERE file_hash = ?1", rusqlite::params![fh]);
+                }
+                let _ = MeshDatabase::purge_kb_assets_for_hashes(&tx, &deleted_hashes);
+                let _ = tx.commit();
+            };
+        }
+        notify_kb_updated(state, "ui_burst_clean");
+    }
+
+    Json(ApiResponse::ok(serde_json::json!({
+        "deleted_count": deleted_hashes.len(),
+        "freed_bytes": freed_bytes,
+        "deleted_hashes": deleted_hashes,
+        "failed": failed,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

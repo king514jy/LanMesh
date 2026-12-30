@@ -721,6 +721,85 @@ fn draw_two_digit_badge(img: &mut RgbImage, cx: i32, cy: i32, value: u8) {
     }
 }
 
+/// 批量拼图对比卡（Contact Sheet）生成结果
+#[derive(Debug, Clone)]
+pub struct ContactSheetResult {
+    pub visual_path: PathBuf,
+    pub grid_layout: String,
+    pub width: u32,
+    pub height: u32,
+    pub slot_count: usize,
+}
+
+/// 将 2~9 张轻量视觉图按网格拼成单张带 `01..0N` 角标的对比图，供 AI 同屏横比连拍/相似图
+pub fn prepare_contact_sheet(
+    images: &[(PathBuf, u8)],
+    cache_key: &str,
+) -> Result<ContactSheetResult> {
+    let count = images.len().min(9);
+    if count < 2 {
+        return Err(anyhow!("生成拼图对比卡至少需要 2 张图片"));
+    }
+
+    let (cols, rows): (u32, u32) = match count {
+        2 => (2, 1),
+        3..=4 => (2, 2),
+        5..=6 => (3, 2),
+        _ => (3, 3),
+    };
+    let grid_layout = format!("{}x{}", cols, rows);
+
+    let tile_w = 520u32;
+    let tile_h = 390u32;
+    let gap = 6u32;
+    let canvas_w = cols * tile_w + (cols + 1) * gap;
+    let canvas_h = rows * tile_h + (rows + 1) * gap;
+
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, image::Rgb([24, 24, 28]));
+
+    for (idx, (img_path, slot_num)) in images.iter().take(count).enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let tile_x = gap + col * (tile_w + gap);
+        let tile_y = gap + row * (tile_h + gap);
+
+        let dyn_img = image::open(img_path)
+            .with_context(|| format!("打开拼图成员图失败: {}", img_path.display()))?;
+        let resized = dyn_img.resize(tile_w, tile_h, image::imageops::FilterType::Triangle);
+        let rgb = resized.to_rgb8();
+        let (rw, rh) = rgb.dimensions();
+        let off_x = tile_x + (tile_w.saturating_sub(rw)) / 2;
+        let off_y = tile_y + (tile_h.saturating_sub(rh)) / 2;
+
+        image::imageops::replace(&mut canvas, &rgb, off_x as i64, off_y as i64);
+
+        // 左上角高对比度编号角标（01..09）
+        draw_two_digit_badge(&mut canvas, tile_x as i32 + 24, tile_y as i32 + 18, *slot_num);
+    }
+
+    let cache_dir = resolve_ai_visual_cache_dir();
+    std::fs::create_dir_all(&cache_dir)?;
+    let safe_key: String = cache_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(64)
+        .collect();
+    let out_jpg = cache_dir.join(format!("sheet_{}.jpg", safe_key));
+
+    let mut out = std::fs::File::create(&out_jpg)?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
+    encoder.encode_image(&DynamicImage::ImageRgb8(canvas))?;
+    prune_visual_cache_if_needed(&cache_dir, MAX_VISUAL_CACHE_FILES);
+
+    Ok(ContactSheetResult {
+        visual_path: out_jpg,
+        grid_layout,
+        width: canvas_w,
+        height: canvas_h,
+        slot_count: count,
+    })
+}
+
 /// 在临时 AI 视觉预览图上叠加 10%..90% 高对比度构图刻度线与数字标尺（绝不修改原图）
 pub fn overlay_composition_grid_on_image(src_path: &Path, dst_path: &Path) -> Result<()> {
     let dyn_img = image::open(src_path)
@@ -782,5 +861,29 @@ mod tests {
         let s: f64 = parts[2].trim().parse().unwrap();
         let total = h * 3600.0 + m * 60.0 + s;
         assert!((total - 83.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_prepare_contact_sheet_generates_valid_jpeg() {
+        let tmp = std::env::temp_dir().join("lanmesh_contact_sheet_unit_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut inputs = Vec::new();
+        let colors = [[200u8, 60, 60], [60, 200, 60], [60, 60, 200]];
+        for (i, c) in colors.iter().enumerate() {
+            let p = tmp.join(format!("img_{}.png", i));
+            let img = RgbImage::from_pixel(120, 90, image::Rgb(*c));
+            DynamicImage::ImageRgb8(img)
+                .save_with_format(&p, ImageFormat::Png)
+                .unwrap();
+            inputs.push((p, (i + 1) as u8));
+        }
+
+        let res = prepare_contact_sheet(&inputs, "unit_test_3").unwrap();
+        assert_eq!(res.grid_layout, "2x2");
+        assert_eq!(res.slot_count, 3);
+        assert!(res.visual_path.exists());
+
+        let _ = std::fs::remove_file(&res.visual_path);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

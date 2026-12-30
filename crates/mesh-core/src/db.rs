@@ -609,6 +609,7 @@ impl MeshDatabase {
         )?;
         let _ = conn.execute("ALTER TABLE photo_metadata ADD COLUMN hd_thumb_file TEXT;", []);
         let _ = conn.execute("ALTER TABLE photo_metadata ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT 0;", []);
+        let _ = conn.execute("ALTER TABLE photo_metadata ADD COLUMN dhash INTEGER;", []);
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_photo_meta_hd_lru ON photo_metadata(last_accessed_at ASC) WHERE hd_thumb_file IS NOT NULL AND hd_thumb_file != '';",
             [],
@@ -1083,6 +1084,22 @@ impl MeshDatabase {
                 meta.iso.map(|v| v as i64),
                 now,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// 增量写入或更新照片的 64-bit 差异感知哈希 (dHash)
+    pub fn update_photo_dhash(conn: &Connection, file_hash: &str, dhash: i64) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            r#"
+            INSERT INTO photo_metadata (file_hash, orientation, dhash, last_accessed_at, updated_at)
+            VALUES (?1, 1, ?2, 0, ?3)
+            ON CONFLICT(file_hash) DO UPDATE SET
+                dhash = excluded.dhash,
+                updated_at = excluded.updated_at
+            "#,
+            params![file_hash, dhash, now],
         )?;
         Ok(())
     }

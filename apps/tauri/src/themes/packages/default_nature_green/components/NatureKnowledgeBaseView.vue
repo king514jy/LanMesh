@@ -1026,7 +1026,8 @@
     <Teleport to="body">
       <div
         v-if="lightboxVisible"
-        class="fixed inset-0 z-[1350] bg-black/88 backdrop-blur-xs flex flex-col select-none"
+        class="fixed inset-0 z-[1350] bg-black/85 backdrop-blur-xs flex flex-col select-none"
+        style="background-color: rgba(0, 0, 0, 0.88);"
         @click.self="closeLightbox"
       >
         <div class="shrink-0 flex items-center justify-between gap-3 px-5 py-3 text-white/90 bg-black/40">

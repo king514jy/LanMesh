@@ -2,7 +2,7 @@
   <div ref="galleryRootRef" class="w-full select-none">
     <!-- 筛选后无内容提示 -->
     <div
-      v-if="files.length === 0"
+      v-if="displayFiles.length === 0"
       class="flex flex-col items-center justify-center py-24 select-none text-center"
     >
       <div class="w-12 h-12 rounded-2xl bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-center text-slate-400 dark:text-slate-500 mb-2.5 shadow-xs">
@@ -14,7 +14,7 @@
     <!-- 模式 1: 画廊宫格 (Grid) -->
     <NatureAlbumGridView
       v-else-if="layoutMode === 'grid'"
-      :files="files"
+      :files="displayFiles"
       :card-size="cardSize"
       :container-width="containerWidth"
       :local-scroll-top="localScrollTop"
@@ -25,14 +25,14 @@
       @open="emit('open', $event)"
       @select="emit('select', $event)"
       @toggle-select="emit('toggleSelect', $event)"
-      @contextmenu="(ev, f) => emit('contextmenu', ev, f)"
+      @contextmenu="(ev, f) => handleCardContextMenu(ev, f)"
       @image-load="onImageLoad"
     />
 
     <!-- 模式 2: 瀑布流 (Masonry) -->
     <NatureAlbumMasonryView
       v-else-if="layoutMode === 'masonry'"
-      :files="files"
+      :files="displayFiles"
       :card-size="cardSize"
       :container-width="containerWidth"
       :local-scroll-top="localScrollTop"
@@ -43,14 +43,14 @@
       @open="emit('open', $event)"
       @select="emit('select', $event)"
       @toggle-select="emit('toggleSelect', $event)"
-      @contextmenu="(ev, f) => emit('contextmenu', ev, f)"
+      @contextmenu="(ev, f) => handleCardContextMenu(ev, f)"
       @image-load="onImageLoad"
     />
 
     <!-- 模式 3: 3D CoverFlow 立体画廊 -->
     <NatureAlbumCoverflowView
       v-else-if="layoutMode === 'coverflow'"
-      :files="files"
+      :files="displayFiles"
       :total-files="fn.explorer.totalFiles"
       :has-more-files="hasMoreFiles"
       :container-width="containerWidth"
@@ -60,7 +60,7 @@
       :get-stream-url="getStreamUrl"
       :get-aspect-ratio="getFileAspectRatio"
       @open="emit('open', $event)"
-      @contextmenu="(ev, f) => emit('contextmenu', ev, f)"
+      @contextmenu="(ev, f) => handleCardContextMenu(ev, f)"
       @image-load="onImageLoad"
       @request-load-more="handleRequestLoadMore"
     />
@@ -68,7 +68,7 @@
     <!-- 模式 4: 时间轴视图 (Timeline) -->
     <NatureAlbumTimelineView
       v-else-if="layoutMode === 'timeline'"
-      :files="files"
+      :files="displayFiles"
       :card-size="cardSize"
       :container-width="containerWidth"
       :local-scroll-top="localScrollTop"
@@ -79,7 +79,7 @@
       @open="emit('open', $event)"
       @select="emit('select', $event)"
       @toggle-select="emit('toggleSelect', $event)"
-      @contextmenu="(ev, f) => emit('contextmenu', ev, f)"
+      @contextmenu="(ev, f) => handleCardContextMenu(ev, f)"
       @image-load="onImageLoad"
     />
 
@@ -93,15 +93,24 @@
       :available-height="coverflowAvailableHeight"
       @open="(file, contextFiles) => emit('open', file, contextFiles)"
       @toggle-select="emit('toggleSelect', $event)"
-      @contextmenu="(ev, f) => emit('contextmenu', ev, f)"
+      @contextmenu="(ev, f) => handleCardContextMenu(ev, f)"
+    />
+
+    <!-- 连拍组同屏对比与换选弹窗 -->
+    <NatureAlbumBurstModal
+      :group="activeBurstGroup"
+      :endpoint="activeEndpoint"
+      @close="activeBurstGroupId = null"
+      @changed="handleBurstChanged"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, provide, nextTick, onMounted, onUnmounted } from "vue";
 import { Image as ImageIcon } from "lucide-vue-next";
 import { useI18n } from "../../../../core/i18n";
+import { ApiService } from "../../../../core/services/api";
 import type { FileItemModel, AlbumLayoutMode } from "../../../../core/types";
 import type { AppFunctionContext } from "../../../../core/context/app_function_context";
 import NatureAlbumGridView from "./album/NatureAlbumGridView.vue";
@@ -109,6 +118,7 @@ import NatureAlbumMasonryView from "./album/NatureAlbumMasonryView.vue";
 import NatureAlbumCoverflowView from "./album/NatureAlbumCoverflowView.vue";
 import NatureAlbumTimelineView from "./album/NatureAlbumTimelineView.vue";
 import NatureAlbumMapView from "./album/NatureAlbumMapView.vue";
+import NatureAlbumBurstModal, { type BurstGroupUi } from "./album/NatureAlbumBurstModal.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -119,11 +129,13 @@ const props = withDefaults(
     selectedPaths: Set<string>;
     scrollTop?: number;
     viewportHeight?: number;
+    stackBursts?: boolean;
   }>(),
   {
     cardSize: 156,
     scrollTop: 0,
     viewportHeight: 800,
+    stackBursts: true,
   }
 );
 
@@ -131,10 +143,121 @@ const emit = defineEmits<{
   (e: "open", file: FileItemModel, contextFiles?: FileItemModel[]): void;
   (e: "select", file: FileItemModel): void;
   (e: "toggleSelect", path: string): void;
-  (e: "contextmenu", ev: MouseEvent, file: FileItemModel): void;
+  (e: "contextmenu", ev: MouseEvent, file: FileItemModel, burstGroupFiles?: FileItemModel[]): void;
 }>();
 
 const { t } = useI18n();
+
+const burstByHash = ref<
+  Record<
+    string,
+    {
+      group_id: string;
+      role: "primary" | "alternate";
+      alt_index: number;
+      primary_hash: string;
+      member_count: number;
+      diff_note?: string | null;
+    }
+  >
+>({});
+const burstGroupsById = ref<Record<string, BurstGroupUi>>({});
+const activeBurstGroupId = ref<string | null>(null);
+
+const activeEndpoint = computed<string | undefined>(() => {
+  return props.fn.devices.selectedDevice?.endpoint;
+});
+
+const activeBurstGroup = computed<BurstGroupUi | null>(() => {
+  if (!activeBurstGroupId.value) return null;
+  return burstGroupsById.value[activeBurstGroupId.value] || null;
+});
+
+async function refreshBurstGroups() {
+  const hashes = Array.from(
+    new Set(props.files.map((f) => f.hash).filter((h): h is string => !!h))
+  );
+  if (hashes.length === 0) {
+    burstByHash.value = {};
+    burstGroupsById.value = {};
+    return;
+  }
+  const res = await ApiService.queryBurstGroups(hashes, activeEndpoint.value);
+  if (res) {
+    burstByHash.value = res.groups_by_hash || {};
+    burstGroupsById.value = res.groups || {};
+  }
+}
+
+watch(
+  () => [props.files.map((f) => f.hash).join(","), activeEndpoint.value],
+  () => {
+    refreshBurstGroups();
+  },
+  { immediate: true }
+);
+
+const presentHashSet = computed(() => new Set(props.files.map((f) => f.hash).filter(Boolean)));
+
+const displayFiles = computed<FileItemModel[]>(() => {
+  if (!props.stackBursts) return props.files;
+  return props.files.filter((f) => {
+    if (!f.hash) return true;
+    const info = burstByHash.value[f.hash];
+    if (info && info.role === "alternate" && presentHashSet.value.has(info.primary_hash)) {
+      return false;
+    }
+    return true;
+  });
+});
+
+function buildBurstGroupFiles(hash?: string): FileItemModel[] | undefined {
+  if (!hash) return undefined;
+  const info = burstByHash.value[hash];
+  if (!info) return undefined;
+  const grp = burstGroupsById.value[info.group_id];
+  if (!grp || grp.members.length < 2) return undefined;
+
+  const existingByHash = new Map<string, FileItemModel>();
+  for (const f of props.files) {
+    if (f.hash) existingByHash.set(f.hash, f);
+  }
+
+  return grp.members.map((m) => {
+    const existing = existingByHash.get(m.file_hash);
+    if (existing) return existing;
+    return {
+      id: m.file_hash,
+      name: m.file_name || m.file_hash.slice(0, 12),
+      path: m.file_path,
+      size: m.size_bytes || 0,
+      mime_type: "image/jpeg",
+      hash: m.file_hash,
+      modified_at: m.taken_at || 0,
+      mount_id: m.mount_id || undefined,
+      thumbnail_url:
+        m.mount_id && m.file_path
+          ? ApiService.getMountThumbnailUrl(m.mount_id, m.file_path)
+          : ApiService.getFileThumbnailUrl(m.file_hash, activeEndpoint.value),
+    };
+  });
+}
+
+function handleCardContextMenu(ev: MouseEvent, file: FileItemModel) {
+  emit("contextmenu", ev, file, buildBurstGroupFiles(file.hash));
+}
+
+async function handleBurstChanged() {
+  await refreshBurstGroups();
+  await props.fn.explorer.refreshSilently?.(props.fn.devices.selectedDevice);
+}
+
+provide("albumBurstContext", {
+  getBurstInfo: (hash?: string) => (hash ? burstByHash.value[hash] || null : null),
+  openBurstModal: (groupId: string) => {
+    activeBurstGroupId.value = groupId;
+  },
+});
 
 const galleryRootRef = ref<HTMLElement | null>(null);
 const containerWidth = ref<number>(Math.max(480, window.innerWidth - 320));

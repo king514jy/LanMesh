@@ -371,6 +371,17 @@
                     />
                     <span>{{ t('album.filterVideos') }}</span>
                   </label>
+                  <label
+                    class="flex items-center space-x-1.5 cursor-pointer hover:text-primary transition-colors"
+                    title="折叠连拍组备选照片，仅展示唯一「精选」代表帧"
+                  >
+                    <Checkbox
+                      v-model="albumStackBursts"
+                      :binary="true"
+                      size="small"
+                    />
+                    <span>折叠连拍</span>
+                  </label>
                 </div>
 
                 <button
@@ -406,6 +417,7 @@
                 :files="fn.explorer.filteredFiles"
                 :layout-mode="currentAlbumLayout"
                 :card-size="albumGridSizeValue"
+                :stack-bursts="albumStackBursts"
                 :selected-paths="fn.explorer.selectedItemPaths"
                 :scroll-top="albumScrollTop"
                 :viewport-height="albumViewportHeight"
@@ -1150,6 +1162,7 @@
                     :files="fn.explorer.filteredFiles"
                     :layout-mode="currentAlbumLayout"
                     :card-size="albumGridSizeValue"
+                    :stack-bursts="albumStackBursts"
                     :selected-paths="fn.explorer.selectedItemPaths"
                     :scroll-top="directoryScrollTop"
                     :viewport-height="directoryViewportHeight"
@@ -1552,6 +1565,7 @@ const contextMenu = ref();
 const folderContextMenuRef = ref();
 const folderContextMenuItems = ref<any[]>([]);
 const mediaPreviewModal = ref();
+const albumStackBursts = ref<boolean>(true);
 const transferModal = ref();
 const settingsDialog = ref();
 const shareManageModal = ref();
@@ -2456,11 +2470,11 @@ const handleEnqueue = (file: FileItemModel) => {
   });
 };
 
-const handleContextMenu = (ev: MouseEvent, file: FileItemModel) => {
+const handleContextMenu = (ev: MouseEvent, file: FileItemModel, burstGroupFiles?: FileItemModel[]) => {
   if (!props.fn.explorer.selectedItemPaths.has(file.path)) {
     props.fn.explorer.selectSingle(file.path);
   }
-  contextMenu.value?.show(ev, file);
+  contextMenu.value?.show(ev, file, burstGroupFiles);
 };
 
 const handleSendFile = (_file: FileItemModel) => {

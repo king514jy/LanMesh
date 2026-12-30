@@ -348,6 +348,163 @@ pub struct KbDocumentCardDto {
     pub updated_at: i64,
 }
 
+/// 连拍内容组系统派生标签常量（统一由服务端事务自动维护，不依赖 AI 手填）
+pub const BURST_TAG_BEST: &str = "精选";
+pub const BURST_TAG_PRIMARY: &str = "连拍代表";
+pub const BURST_TAG_ALTERNATE: &str = "连拍备选";
+pub const BURST_TAG_GROUP: &str = "连拍";
+pub const LEGACY_BURST_TAG_BEST: &str = "优";
+
+/// 剥离所有连拍系统状态标签（含历史遗留「优」），保留纯净的场景/人物/事件实体标签
+pub fn strip_burst_system_tags(entities: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(entities.len());
+    for raw in entities {
+        let t = raw.trim();
+        if t.is_empty()
+            || matches!(
+                t,
+                BURST_TAG_BEST
+                    | BURST_TAG_PRIMARY
+                    | BURST_TAG_ALTERNATE
+                    | BURST_TAG_GROUP
+                    | LEGACY_BURST_TAG_BEST
+            )
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// 根据组内角色（"primary" / "alternate" / None）自动派生系统标签，确保单张绝不误标「精选」
+pub fn derive_burst_entities(base_entities: &[String], role: Option<&str>) -> Vec<String> {
+    let mut out = strip_burst_system_tags(base_entities);
+    match role {
+        Some("primary") => {
+            for tag in [BURST_TAG_BEST, BURST_TAG_PRIMARY, BURST_TAG_GROUP] {
+                if !out.iter().any(|x| x == tag) {
+                    out.push(tag.to_string());
+                }
+            }
+        }
+        Some("alternate") => {
+            for tag in [BURST_TAG_ALTERNATE, BURST_TAG_GROUP] {
+                if !out.iter().any(|x| x == tag) {
+                    out.push(tag.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 剥离标题末尾的「（备选N）」「(备选N)」「（...·备选N）」「(...·备选N）」后缀，防止切换代表帧或重编号时叠字
+pub fn strip_alternate_title_suffix(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    loop {
+        let trimmed = s.trim_end();
+        let next = if let Some(rest) = trimmed.strip_suffix('）') {
+            if let Some(pos) = rest.rfind("（备选") {
+                let digits = &rest[pos + "（备选".len()..];
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    Some(trimmed[..pos].trim_end().to_string())
+                } else {
+                    None
+                }
+            } else if let Some(pos) = rest.rfind("·备选").or_else(|| rest.rfind("・备选")) {
+                let sep_len = if rest[pos..].starts_with("·备选") {
+                    "·备选".len()
+                } else {
+                    "・备选".len()
+                };
+                let digits = &rest[pos + sep_len..];
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    // e.g. "标题（11月12日·备选1）" -> "标题（11月12日）"
+                    Some(format!("{}）", rest[..pos].trim_end()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if let Some(rest) = trimmed.strip_suffix(')') {
+            if let Some(pos) = rest.rfind("(备选") {
+                let digits = &rest[pos + "(备选".len()..];
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    Some(trimmed[..pos].trim_end().to_string())
+                } else {
+                    None
+                }
+            } else if let Some(pos) = rest.rfind("·备选").or_else(|| rest.rfind("・备选")) {
+                let sep_len = if rest[pos..].starts_with("·备选") {
+                    "·备选".len()
+                } else {
+                    "・备选".len()
+                };
+                let digits = &rest[pos + sep_len..];
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    Some(format!("{})", rest[..pos].trim_end()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(cleaned) = next {
+            s = cleaned;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaGroupMemberInput {
+    pub file_hash: String,
+    #[serde(default)]
+    pub taken_at: Option<i64>,
+    #[serde(default)]
+    pub hamming_dist: Option<i32>,
+    #[serde(default)]
+    pub diff_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaGroupMemberDto {
+    pub group_id: String,
+    pub file_hash: String,
+    pub role: String, // "primary" | "alternate"
+    pub alt_index: i32,
+    #[serde(default)]
+    pub taken_at: Option<i64>,
+    #[serde(default)]
+    pub hamming_dist: Option<i32>,
+    #[serde(default)]
+    pub diff_note: Option<String>,
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaGroupDto {
+    pub group_id: String,
+    pub group_type: String,
+    pub primary_hash: String,
+    pub member_count: usize,
+    pub source: String,
+    pub members: Vec<MediaGroupMemberDto>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 fn default_reading_level() -> String {
     "deep".to_string()
 }
@@ -499,6 +656,32 @@ impl MeshDatabase {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_reg_faces_name ON registered_faces(name);
+
+            -- 连拍与近似内容组主表 (Media Burst / Near-Duplicate Groups)
+            CREATE TABLE IF NOT EXISTS media_groups (
+                group_id TEXT PRIMARY KEY,
+                group_type TEXT NOT NULL DEFAULT 'burst',
+                primary_hash TEXT NOT NULL,
+                member_count INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'ai_confirmed',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_groups_primary ON media_groups(primary_hash);
+
+            -- 连拍内容组成员表（单图最多属一组，明确区分代表与备选序号）
+            CREATE TABLE IF NOT EXISTS media_group_members (
+                group_id TEXT NOT NULL,
+                file_hash TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                alt_index INTEGER NOT NULL DEFAULT 0,
+                taken_at INTEGER,
+                hamming_dist INTEGER,
+                diff_note TEXT,
+                added_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mgm_group_role ON media_group_members(group_id, role, alt_index);
+            CREATE INDEX IF NOT EXISTS idx_mgm_role ON media_group_members(role);
             "#,
         )?;
 
@@ -513,6 +696,9 @@ impl MeshDatabase {
             "DELETE FROM kb_document_cards WHERE reading_level = 'skipped' AND (executive_summary LIKE '%超时%' OR executive_summary LIKE '%轻量资产%')",
             [],
         );
+
+        // 幂等迁移历史「优 / 连拍代表 / 连拍备选」卡片到 media_groups，并将「优」统一归并为「精选」
+        let _ = Self::migrate_legacy_burst_cards(conn);
 
         Ok(())
     }
@@ -874,6 +1060,18 @@ impl MeshDatabase {
         }
 
         let hash_set: std::collections::HashSet<&str> = hashes.iter().map(|s| s.as_str()).collect();
+        let mut affected_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for h in &hash_set {
+            if let Ok(gid) = conn.query_row(
+                "SELECT group_id FROM media_group_members WHERE file_hash = ?1",
+                params![h],
+                |r| r.get::<_, String>(0),
+            ) {
+                affected_groups.insert(gid);
+            }
+            let _ = conn.execute("DELETE FROM media_group_members WHERE file_hash = ?1", params![h]);
+        }
+
         let mut removed_docs = 0usize;
 
         for h in &hash_set {
@@ -885,6 +1083,10 @@ impl MeshDatabase {
             let _ = conn.execute("DELETE FROM kb_chunks_fts WHERE file_hash = ?1", params![h]);
             let _ = conn.execute("DELETE FROM kb_document_cards WHERE file_hash = ?1", params![h]);
             let _ = conn.execute("DELETE FROM kb_topic_members WHERE file_hash = ?1", params![h]);
+        }
+
+        for gid in affected_groups {
+            let _ = Self::rebalance_or_dissolve_group(conn, &gid);
         }
 
         // 重新同步所有主题的 doc_count，并清理成员数为 0 的空主题
@@ -1858,6 +2060,605 @@ impl MeshDatabase {
         }
         Ok(list)
     }
+
+    /// 创建或更新连拍内容组（强制保证：至少 2 张图、单图单组、组内唯一 primary）
+    pub fn upsert_media_group(
+        conn: &Connection,
+        group_id_opt: Option<&str>,
+        group_type: &str,
+        primary_hash: &str,
+        primary_taken_at: Option<i64>,
+        alternates: &[MediaGroupMemberInput],
+        source: &str,
+    ) -> Result<MediaGroupDto> {
+        let primary_hash = primary_hash.trim();
+        if primary_hash.is_empty() {
+            return Err(anyhow::anyhow!("primary_hash 不能为空"));
+        }
+
+        let mut dedup_alts: Vec<MediaGroupMemberInput> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        seen.insert(primary_hash.to_string());
+        for alt in alternates {
+            let h = alt.file_hash.trim();
+            if h.is_empty() || !seen.insert(h.to_string()) {
+                continue;
+            }
+            dedup_alts.push(MediaGroupMemberInput {
+                file_hash: h.to_string(),
+                taken_at: alt.taken_at,
+                hamming_dist: alt.hamming_dist,
+                diff_note: alt
+                    .diff_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            });
+        }
+
+        if dedup_alts.is_empty() {
+            return Err(anyhow::anyhow!("连拍内容组至少需要 2 张不同照片"));
+        }
+
+        let group_id = group_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT group_id FROM media_group_members WHERE file_hash = ?1",
+                    params![primary_hash],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .unwrap_or_else(|| {
+                let prefix_len = primary_hash.len().min(16);
+                format!("burst:{}", &primary_hash[..prefix_len])
+            });
+
+        // 收集所有涉及哈希原本所在的旧组，清理迁移后的残余组
+        let mut old_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for h in &seen {
+            if let Ok(old_gid) = conn.query_row(
+                "SELECT group_id FROM media_group_members WHERE file_hash = ?1",
+                params![h],
+                |r| r.get::<_, String>(0),
+            ) {
+                if old_gid != group_id {
+                    old_groups.insert(old_gid);
+                }
+            }
+            let _ = conn.execute("DELETE FROM media_group_members WHERE file_hash = ?1", params![h]);
+        }
+
+        // 若目标组原先存在不在本次成员集合里的旧成员，剥离其连拍系统标签并移出组
+        let mut evicted_hashes: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT file_hash FROM media_group_members WHERE group_id = ?1") {
+            if let Ok(rows) = stmt.query_map(params![&group_id], |r| r.get::<_, String>(0)) {
+                for old_h in rows.flatten() {
+                    if !seen.contains(&old_h) {
+                        evicted_hashes.push(old_h);
+                    }
+                }
+            }
+        }
+        let _ = conn.execute("DELETE FROM media_group_members WHERE group_id = ?1", params![&group_id]);
+        for eh in evicted_hashes {
+            let _ = Self::strip_card_burst_state(conn, &eh);
+        }
+
+        let now_sec = chrono::Utc::now().timestamp();
+        let member_count = 1 + dedup_alts.len();
+        conn.execute(
+            r#"
+            INSERT INTO media_groups (group_id, group_type, primary_hash, member_count, source, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+            ON CONFLICT(group_id) DO UPDATE SET
+                group_type = excluded.group_type,
+                primary_hash = excluded.primary_hash,
+                member_count = excluded.member_count,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                &group_id,
+                group_type,
+                primary_hash,
+                member_count as i64,
+                source,
+                now_sec,
+            ],
+        )?;
+
+        conn.execute(
+            r#"
+            INSERT INTO media_group_members (group_id, file_hash, role, alt_index, taken_at, hamming_dist, diff_note, added_at)
+            VALUES (?1, ?2, 'primary', 0, ?3, 0, NULL, ?4)
+            "#,
+            params![&group_id, primary_hash, primary_taken_at, now_sec],
+        )?;
+
+        for (idx, alt) in dedup_alts.iter().enumerate() {
+            conn.execute(
+                r#"
+                INSERT INTO media_group_members (group_id, file_hash, role, alt_index, taken_at, hamming_dist, diff_note, added_at)
+                VALUES (?1, ?2, 'alternate', ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    &group_id,
+                    &alt.file_hash,
+                    (idx + 1) as i32,
+                    alt.taken_at,
+                    alt.hamming_dist,
+                    alt.diff_note.as_deref(),
+                    now_sec,
+                ],
+            )?;
+        }
+
+        for old_gid in old_groups {
+            let _ = Self::rebalance_or_dissolve_group(conn, &old_gid);
+        }
+
+        Self::get_media_group_by_id(conn, &group_id)?
+            .ok_or_else(|| anyhow::anyhow!("读取新建连拍组失败"))
+    }
+
+    /// 按 group_id 查询完整连拍内容组及其成员列表
+    pub fn get_media_group_by_id(conn: &Connection, group_id: &str) -> Result<Option<MediaGroupDto>> {
+        let row = conn.query_row(
+            "SELECT group_id, group_type, primary_hash, member_count, source, created_at, updated_at FROM media_groups WHERE group_id = ?1",
+            params![group_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as usize,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            },
+        );
+        let (gid, group_type, primary_hash, member_count, source, created_at, updated_at) = match row {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT group_id, file_hash, role, alt_index, taken_at, hamming_dist, diff_note, added_at
+            FROM media_group_members
+            WHERE group_id = ?1
+            ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, alt_index ASC, added_at ASC
+            "#,
+        )?;
+        let members = stmt
+            .query_map(params![&gid], |r| {
+                Ok(MediaGroupMemberDto {
+                    group_id: r.get(0)?,
+                    file_hash: r.get(1)?,
+                    role: r.get(2)?,
+                    alt_index: r.get(3)?,
+                    taken_at: r.get(4)?,
+                    hamming_dist: r.get(5)?,
+                    diff_note: r.get(6)?,
+                    added_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(Some(MediaGroupDto {
+            group_id: gid,
+            group_type,
+            primary_hash,
+            member_count: members.len().max(member_count),
+            source,
+            members,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    /// 按任意成员 file_hash 查询其所属的连拍内容组
+    pub fn get_media_group_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<MediaGroupDto>> {
+        let gid: Option<String> = conn
+            .query_row(
+                "SELECT group_id FROM media_group_members WHERE file_hash = ?1",
+                params![file_hash],
+                |r| r.get(0),
+            )
+            .ok();
+        match gid {
+            Some(g) => Self::get_media_group_by_id(conn, &g),
+            None => Ok(None),
+        }
+    }
+
+    /// 批量查询一批 file_hash 对应的连拍组与各自成员角色
+    pub fn get_media_groups_map_for_hashes(
+        conn: &Connection,
+        hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, (MediaGroupDto, MediaGroupMemberDto)>> {
+        let mut out = std::collections::HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+
+        let mut group_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for h in hashes {
+            if let Ok(gid) = conn.query_row(
+                "SELECT group_id FROM media_group_members WHERE file_hash = ?1",
+                params![h],
+                |r| r.get::<_, String>(0),
+            ) {
+                group_ids.insert(gid);
+            }
+        }
+
+        for gid in group_ids {
+            if let Some(grp) = Self::get_media_group_by_id(conn, &gid)? {
+                for m in &grp.members {
+                    out.insert(m.file_hash.clone(), (grp.clone(), m.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 内部辅助：剥离单张卡片的连拍系统标签与「（备选N）」标题后缀
+    fn strip_card_burst_state(conn: &Connection, file_hash: &str) -> Result<()> {
+        if let Some(mut card) = Self::get_document_card(conn, file_hash)? {
+            let clean_title = strip_alternate_title_suffix(&card.title);
+            let clean_entities = strip_burst_system_tags(&card.entities);
+            if clean_title != card.title || clean_entities != card.entities {
+                card.title = clean_title;
+                card.entities = clean_entities;
+                card.updated_at = chrono::Utc::now().timestamp();
+                Self::upsert_document_card(conn, &card)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 成员变动后自动重平衡或解散（成员数 < 2 时自动解散并还原单张状态）
+    pub fn rebalance_or_dissolve_group(conn: &Connection, group_id: &str) -> Result<()> {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT file_hash, role
+            FROM media_group_members
+            WHERE group_id = ?1
+            ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, alt_index ASC, added_at ASC
+            "#,
+        )?;
+        let members: Vec<(String, String)> = stmt
+            .query_map(params![group_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        if members.len() < 2 {
+            for (fh, _) in &members {
+                let _ = Self::strip_card_burst_state(conn, fh);
+            }
+            let _ = conn.execute("DELETE FROM media_group_members WHERE group_id = ?1", params![group_id]);
+            let _ = conn.execute("DELETE FROM media_groups WHERE group_id = ?1", params![group_id]);
+            return Ok(());
+        }
+
+        let new_primary = members[0].0.clone();
+        let now_sec = chrono::Utc::now().timestamp();
+        conn.execute(
+            "UPDATE media_group_members SET role = 'primary', alt_index = 0 WHERE group_id = ?1 AND file_hash = ?2",
+            params![group_id, &new_primary],
+        )?;
+        for (idx, (fh, _)) in members.iter().skip(1).enumerate() {
+            conn.execute(
+                "UPDATE media_group_members SET role = 'alternate', alt_index = ?1 WHERE group_id = ?2 AND file_hash = ?3",
+                params![(idx + 1) as i32, group_id, fh],
+            )?;
+        }
+        conn.execute(
+            "UPDATE media_groups SET primary_hash = ?1, member_count = ?2, updated_at = ?3 WHERE group_id = ?4",
+            params![&new_primary, members.len() as i64, now_sec, group_id],
+        )?;
+        Ok(())
+    }
+
+    /// 切换连拍组内唯一最佳代表帧（精选 / 连拍代表），原子重排「（备选N）」并同步卡片与 FTS5 索引
+    pub fn set_media_group_primary(
+        conn: &Connection,
+        group_id_or_hash: &str,
+        new_primary_hash: &str,
+    ) -> Result<MediaGroupDto> {
+        let new_primary_hash = new_primary_hash.trim();
+        let group = Self::get_media_group_by_id(conn, group_id_or_hash)?
+            .or_else(|| Self::get_media_group_by_hash(conn, group_id_or_hash).ok().flatten())
+            .or_else(|| Self::get_media_group_by_hash(conn, new_primary_hash).ok().flatten())
+            .ok_or_else(|| anyhow::anyhow!("未找到对应的连拍内容组"))?;
+
+        if !group.members.iter().any(|m| m.file_hash == new_primary_hash) {
+            return Err(anyhow::anyhow!("目标照片不属于该连拍内容组"));
+        }
+
+        let now_sec = chrono::Utc::now().timestamp();
+        conn.execute(
+            "UPDATE media_groups SET primary_hash = ?1, source = 'user_locked', updated_at = ?2 WHERE group_id = ?3",
+            params![new_primary_hash, now_sec, &group.group_id],
+        )?;
+
+        conn.execute(
+            "UPDATE media_group_members SET role = 'primary', alt_index = 0 WHERE group_id = ?1 AND file_hash = ?2",
+            params![&group.group_id, new_primary_hash],
+        )?;
+
+        let mut alts: Vec<MediaGroupMemberDto> = group
+            .members
+            .iter()
+            .filter(|m| m.file_hash != new_primary_hash)
+            .cloned()
+            .collect();
+        alts.sort_by(|a, b| {
+            a.taken_at
+                .unwrap_or(i64::MAX)
+                .cmp(&b.taken_at.unwrap_or(i64::MAX))
+                .then_with(|| a.added_at.cmp(&b.added_at))
+                .then_with(|| a.file_hash.cmp(&b.file_hash))
+        });
+
+        for (idx, alt) in alts.iter().enumerate() {
+            conn.execute(
+                "UPDATE media_group_members SET role = 'alternate', alt_index = ?1 WHERE group_id = ?2 AND file_hash = ?3",
+                params![(idx + 1) as i32, &group.group_id, &alt.file_hash],
+            )?;
+        }
+
+        // 以原代表卡（或任一成员卡）为权威文案源，同步整组卡片与全文索引
+        let canonical_card = Self::get_document_card(conn, &group.primary_hash)?
+            .or_else(|| {
+                group
+                    .members
+                    .iter()
+                    .find_map(|m| Self::get_document_card(conn, &m.file_hash).ok().flatten())
+            });
+
+        if let Some(base_card) = canonical_card {
+            let base_title = strip_alternate_title_suffix(&base_card.title);
+            let base_entities = strip_burst_system_tags(&base_card.entities);
+
+            let sync_member = |fh: &str, role: &str, alt_idx: usize, diff_note: Option<&str>| -> Result<()> {
+                let target_title = if role == "primary" {
+                    base_title.clone()
+                } else {
+                    format!("{}（备选{}）", base_title, alt_idx)
+                };
+                let target_entities = derive_burst_entities(&base_entities, Some(role));
+                let card = KbDocumentCardDto {
+                    file_hash: fh.to_string(),
+                    title: target_title.clone(),
+                    executive_summary: base_card.executive_summary.clone(),
+                    key_takeaways: base_card.key_takeaways.clone(),
+                    entities: target_entities.clone(),
+                    triage_intent: base_card.triage_intent.clone(),
+                    reading_level: "deep".to_string(),
+                    model_used: base_card.model_used.clone(),
+                    created_at: Self::get_document_card(conn, fh)?
+                        .map(|c| c.created_at)
+                        .unwrap_or(now_sec),
+                    updated_at: now_sec,
+                };
+                Self::upsert_document_card(conn, &card)?;
+
+                let file_info: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT file_path, mime_type FROM files WHERE file_hash = ?1 LIMIT 1",
+                        params![fh],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let fmt = file_info
+                    .as_ref()
+                    .map(|(_, m)| if m.starts_with("video/") { "video" } else { "image" })
+                    .unwrap_or("image");
+
+                let mut md = format!("# {}\n\n", target_title);
+                md.push_str(&format!("- 类型：{}\n", if fmt == "video" { "视频" } else { "图片" }));
+                if let Some((ref fpath, _)) = file_info {
+                    md.push_str(&format!("- 路径：{}\n", fpath));
+                }
+                if role == "alternate" {
+                    md.push_str(&format!("- 所属代表卡：{}\n", new_primary_hash));
+                    if let Some(note) = diff_note {
+                        md.push_str(&format!("- 备选差异：{}\n", note));
+                    }
+                }
+                if !target_entities.is_empty() {
+                    md.push_str(&format!("- 标签：{}\n", target_entities.join("、")));
+                }
+                md.push_str(&format!("\n## 内容总结\n{}\n", base_card.executive_summary));
+                if !base_card.key_takeaways.is_empty() {
+                    md.push_str("\n## 关键要点\n");
+                    for pt in &base_card.key_takeaways {
+                        md.push_str(&format!("- {}\n", pt));
+                    }
+                }
+
+                let tags_str = target_entities.join(" ");
+                let preview: String = base_card.executive_summary.chars().take(200).collect();
+                let char_count = md.chars().count();
+                let fts_content = build_kb_fts_content(&target_title, &md, &tags_str);
+                let chunks = prepare_kb_chunks_for_fts(&target_title, &md);
+                Self::upsert_kb_document_with_fts(
+                    conn,
+                    fh,
+                    &target_title,
+                    fmt,
+                    &md,
+                    &preview,
+                    char_count,
+                    char_count,
+                    &tags_str,
+                    &fts_content,
+                )?;
+                Self::upsert_kb_chunks(conn, fh, &target_title, &chunks)?;
+                Ok(())
+            };
+
+            sync_member(new_primary_hash, "primary", 0, None)?;
+            for (idx, alt) in alts.iter().enumerate() {
+                sync_member(&alt.file_hash, "alternate", idx + 1, alt.diff_note.as_deref())?;
+            }
+        }
+
+        Self::get_media_group_by_id(conn, &group.group_id)?
+            .ok_or_else(|| anyhow::anyhow!("切换代表帧后读取组信息失败"))
+    }
+
+    /// 幂等迁移历史「优 / 连拍代表 / 连拍备选」卡片到 media_groups，并将「优」统一归并为「精选」
+    pub fn migrate_legacy_burst_cards(conn: &Connection) -> Result<usize> {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT file_hash, title, entities_json
+            FROM kb_document_cards
+            WHERE entities_json LIKE '%"优"%'
+               OR entities_json LIKE '%"连拍代表"%'
+               OR entities_json LIKE '%"连拍备选"%'
+            "#,
+        )?;
+        let legacy_rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        if legacy_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut card_entities: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut card_titles: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (fh, title, ent_json) in &legacy_rows {
+            card_titles.insert(fh.clone(), title.clone());
+            if let Ok(ents) = serde_json::from_str::<Vec<String>>(ent_json) {
+                card_entities.insert(fh.clone(), ents);
+            }
+        }
+
+        // 加载 relation 超边以寻找同组备选
+        let mut relations: Vec<Vec<String>> = Vec::new();
+        if let Ok(mut rel_stmt) =
+            conn.prepare("SELECT member_hashes_json FROM kb_hyperedges WHERE edge_type = 'relation'")
+        {
+            if let Ok(rows) = rel_stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for j in rows.flatten() {
+                    if let Ok(m) = serde_json::from_str::<Vec<String>>(&j) {
+                        if m.len() >= 2 {
+                            relations.push(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_primary_ents = |ents: &[String]| -> bool {
+            ents.iter()
+                .any(|e| e == BURST_TAG_PRIMARY || e == LEGACY_BURST_TAG_BEST || e == BURST_TAG_BEST)
+        };
+
+        let mut migrated_groups = 0usize;
+        for (fh, _, _) in &legacy_rows {
+            let Some(ents) = card_entities.get(fh) else {
+                continue;
+            };
+            if !is_primary_ents(ents) {
+                continue;
+            }
+            if Self::get_media_group_by_hash(conn, fh)?.is_some() {
+                continue;
+            }
+
+            let primary_base_title = card_titles
+                .get(fh)
+                .map(|t| strip_alternate_title_suffix(t))
+                .unwrap_or_default();
+
+            let mut alt_hashes: Vec<String> = Vec::new();
+            for rel in &relations {
+                if rel.iter().any(|m| m == fh) {
+                    let primary_count_in_rel = rel
+                        .iter()
+                        .filter(|m| {
+                            card_entities
+                                .get(m.as_str())
+                                .map(|e| is_primary_ents(e))
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    for m in rel {
+                        if m != fh && !alt_hashes.contains(m) {
+                            if let Some(m_ents) = card_entities.get(m) {
+                                if m_ents.iter().any(|e| e == BURST_TAG_ALTERNATE) {
+                                    // 若该 relation 超边混入了多个代表帧，必须校验剥离备选后缀后的标题一致，防止跨组误抢
+                                    if primary_count_in_rel > 1 {
+                                        let m_base = card_titles
+                                            .get(m)
+                                            .map(|t| strip_alternate_title_suffix(t))
+                                            .unwrap_or_default();
+                                        if m_base != primary_base_title {
+                                            continue;
+                                        }
+                                    }
+                                    alt_hashes.push(m.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !alt_hashes.is_empty() {
+                let alt_inputs: Vec<MediaGroupMemberInput> = alt_hashes
+                    .into_iter()
+                    .map(|ah| MediaGroupMemberInput {
+                        file_hash: ah,
+                        taken_at: None,
+                        hamming_dist: None,
+                        diff_note: None,
+                    })
+                    .collect();
+                if Self::upsert_media_group(conn, None, "burst", fh, None, &alt_inputs, "migrated").is_ok() {
+                    migrated_groups += 1;
+                }
+            }
+        }
+
+        // 将历史「优」统一标准化：在组内且为代表帧 -> 替换为「精选」；孤立单张误标「优」-> 剥离系统标签
+        for (fh, _, _) in &legacy_rows {
+            if let Ok(Some(mut card)) = Self::get_document_card(conn, fh) {
+                let has_legacy_best = card.entities.iter().any(|e| e == LEGACY_BURST_TAG_BEST);
+                if !has_legacy_best {
+                    continue;
+                }
+                let role_in_group: Option<String> = conn
+                    .query_row(
+                        "SELECT role FROM media_group_members WHERE file_hash = ?1",
+                        params![fh],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let new_entities = derive_burst_entities(&card.entities, role_in_group.as_deref());
+                if new_entities != card.entities {
+                    card.entities = new_entities;
+                    card.updated_at = chrono::Utc::now().timestamp();
+                    let _ = Self::upsert_document_card(conn, &card);
+                }
+            }
+        }
+
+        Ok(migrated_groups)
+    }
 }
 
 #[cfg(test)]
@@ -1917,5 +2718,241 @@ mod tests {
 
         let paths = MeshDatabase::list_unindexed_kb_file_paths(&conn, 50).unwrap();
         assert_eq!(paths, vec!["E:/docs/report.pdf".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod burst_group_tests {
+    use super::*;
+
+    fn seed_card(conn: &Connection, hash: &str, title: &str, entities: Vec<&str>) {
+        let now = chrono::Utc::now().timestamp();
+        let card = KbDocumentCardDto {
+            file_hash: hash.to_string(),
+            title: title.to_string(),
+            executive_summary: "橘子洲头江边合影".to_string(),
+            key_takeaways: vec!["清晰".to_string()],
+            entities: entities.into_iter().map(|s| s.to_string()).collect(),
+            triage_intent: Some("现场照片".to_string()),
+            reading_level: "deep".to_string(),
+            model_used: Some("workbuddy".to_string()),
+            created_at: now,
+            updated_at: now,
+        };
+        MeshDatabase::upsert_document_card(conn, &card).unwrap();
+    }
+
+    #[test]
+    fn test_upsert_requires_at_least_two_photos() {
+        let conn = Connection::open_in_memory().unwrap();
+        MeshDatabase::init_kb_tables(&conn).unwrap();
+
+        let err = MeshDatabase::upsert_media_group(&conn, None, "burst", "h1", None, &[], "ai_confirmed");
+        assert!(err.is_err());
+
+        let dup_err = MeshDatabase::upsert_media_group(
+            &conn,
+            None,
+            "burst",
+            "h1",
+            None,
+            &[MediaGroupMemberInput {
+                file_hash: "h1".to_string(),
+                taken_at: None,
+                hamming_dist: None,
+                diff_note: None,
+            }],
+            "ai_confirmed",
+        );
+        assert!(dup_err.is_err());
+    }
+
+    #[test]
+    fn test_set_primary_and_dissolve_invariants() {
+        let conn = Connection::open_in_memory().unwrap();
+        MeshDatabase::init_kb_tables(&conn).unwrap();
+
+        seed_card(&conn, "h1", "江边合影", vec!["长沙出行", "精选", "连拍代表", "连拍"]);
+        seed_card(&conn, "h2", "江边合影（备选1）", vec!["长沙出行", "连拍备选", "连拍"]);
+
+        let grp = MeshDatabase::upsert_media_group(
+            &conn,
+            None,
+            "burst",
+            "h1",
+            Some(100),
+            &[MediaGroupMemberInput {
+                file_hash: "h2".to_string(),
+                taken_at: Some(102),
+                hamming_dist: None,
+                diff_note: Some("轻微闭眼".to_string()),
+            }],
+            "ai_confirmed",
+        )
+        .unwrap();
+        assert_eq!(grp.member_count, 2);
+        assert_eq!(grp.primary_hash, "h1");
+
+        // 切换最佳帧为 h2
+        let updated = MeshDatabase::set_media_group_primary(&conn, &grp.group_id, "h2").unwrap();
+        assert_eq!(updated.primary_hash, "h2");
+        let c2 = MeshDatabase::get_document_card(&conn, "h2").unwrap().unwrap();
+        let c1 = MeshDatabase::get_document_card(&conn, "h1").unwrap().unwrap();
+        assert_eq!(c2.title, "江边合影");
+        assert!(c2.entities.contains(&"精选".to_string()));
+        assert!(c2.entities.contains(&"连拍代表".to_string()));
+        assert_eq!(c1.title, "江边合影（备选1）");
+        assert!(c1.entities.contains(&"连拍备选".to_string()));
+        assert!(!c1.entities.contains(&"精选".to_string()));
+
+        // 删除 h1 后仅剩 1 张，组自动解散且 h2 剥离「精选 / 连拍代表」
+        MeshDatabase::purge_kb_assets_for_hashes(&conn, &["h1".to_string()]).unwrap();
+        assert!(MeshDatabase::get_media_group_by_hash(&conn, "h2").unwrap().is_none());
+        let c2_after = MeshDatabase::get_document_card(&conn, "h2").unwrap().unwrap();
+        assert!(!c2_after.entities.contains(&"精选".to_string()));
+        assert!(!c2_after.entities.contains(&"连拍代表".to_string()));
+        assert!(c2_after.entities.contains(&"长沙出行".to_string()));
+    }
+
+    #[test]
+    fn test_migrate_legacy_you_cards() {
+        let conn = Connection::open_in_memory().unwrap();
+        MeshDatabase::init_kb_tables(&conn).unwrap();
+
+        seed_card(&conn, "p1", "出门照片", vec!["上学出门", "优", "连拍代表", "连拍"]);
+        seed_card(&conn, "p2", "出门照片（备选1）", vec!["上学出门", "连拍备选", "连拍"]);
+        seed_card(&conn, "s1", "误标单张", vec!["上学出门", "优"]);
+        MeshDatabase::upsert_hyperedge(
+            &conn,
+            "relation",
+            "出门照片",
+            &["p1".to_string(), "p2".to_string()],
+            None,
+        )
+        .unwrap();
+
+        let migrated = MeshDatabase::migrate_legacy_burst_cards(&conn).unwrap();
+        assert_eq!(migrated, 1);
+
+        let grp = MeshDatabase::get_media_group_by_hash(&conn, "p1").unwrap().unwrap();
+        assert_eq!(grp.primary_hash, "p1");
+        assert_eq!(grp.member_count, 2);
+
+        let p1_card = MeshDatabase::get_document_card(&conn, "p1").unwrap().unwrap();
+        assert!(p1_card.entities.contains(&"精选".to_string()));
+        assert!(!p1_card.entities.contains(&"优".to_string()));
+
+        let s1_card = MeshDatabase::get_document_card(&conn, "s1").unwrap().unwrap();
+        assert!(!s1_card.entities.contains(&"优".to_string()));
+        assert!(!s1_card.entities.contains(&"精选".to_string()));
+    }
+
+    #[test]
+    fn test_dot_alt_suffix_and_cross_group_relation_guard() {
+        assert_eq!(
+            strip_alternate_title_suffix("秦逍悦在中式石牌坊前自拍留影（11月12日·备选1）"),
+            "秦逍悦在中式石牌坊前自拍留影（11月12日）"
+        );
+        assert_eq!(
+            strip_alternate_title_suffix("江边合影（备选2）"),
+            "江边合影"
+        );
+
+        let conn = Connection::open_in_memory().unwrap();
+        MeshDatabase::init_kb_tables(&conn).unwrap();
+
+        seed_card(&conn, "w1", "秦逍悦在球场围网前挥手（11月12日）", vec!["优", "连拍代表", "连拍"]);
+        seed_card(&conn, "w2", "秦逍悦在球场围网前挥手（11月12日·备选1）", vec!["连拍备选", "连拍"]);
+        seed_card(&conn, "d1", "秦逍悦在球场围网前蹲姿留影（11月12日）", vec!["优", "连拍代表", "连拍"]);
+        seed_card(&conn, "d2", "秦逍悦在球场围网前蹲姿留影（11月12日·备选1）", vec!["连拍备选", "连拍"]);
+
+        // 模拟真实库中出现的跨组 relation 超边（同时含 w1、w2 和 d1）
+        MeshDatabase::upsert_hyperedge(
+            &conn,
+            "relation",
+            "球场围网前挥手",
+            &["w1".to_string(), "w2".to_string(), "d1".to_string()],
+            None,
+        )
+        .unwrap();
+        MeshDatabase::upsert_hyperedge(
+            &conn,
+            "relation",
+            "球场围网前蹲姿留影",
+            &["d1".to_string(), "d2".to_string()],
+            None,
+        )
+        .unwrap();
+
+        let migrated = MeshDatabase::migrate_legacy_burst_cards(&conn).unwrap();
+        assert_eq!(migrated, 2);
+
+        let g_w = MeshDatabase::get_media_group_by_hash(&conn, "w1").unwrap().unwrap();
+        let g_d = MeshDatabase::get_media_group_by_hash(&conn, "d1").unwrap().unwrap();
+        assert_ne!(g_w.group_id, g_d.group_id);
+        assert_eq!(g_w.member_count, 2);
+        assert_eq!(g_d.member_count, 2);
+        assert!(g_w.members.iter().any(|m| m.file_hash == "w2"));
+        assert!(g_d.members.iter().any(|m| m.file_hash == "d2"));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_dry_run_on_db_copy() {
+        let copy_path = std::env::var("LANMESH_TEST_DB_COPY")
+            .expect("Set LANMESH_TEST_DB_COPY to a temporary copy of lanmesh_content.db");
+        let conn = Connection::open(&copy_path).unwrap();
+        MeshDatabase::init_kb_tables(&conn).unwrap();
+
+        let group_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_groups", [], |r| r.get(0))
+            .unwrap();
+        let member_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_group_members", [], |r| r.get(0))
+            .unwrap();
+        let remaining_you: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kb_document_cards WHERE entities_json LIKE '%\"优\"%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        println!(
+            "Dry-run migration result: groups={}, members={}, remaining_优={}",
+            group_count, member_count, remaining_you
+        );
+        assert_eq!(group_count, 16);
+        assert_eq!(member_count, 49);
+        assert_eq!(remaining_you, 0);
+
+        // 验证「挥手」与「蹲姿留影」未串组
+        let wave_gid: String = conn
+            .query_row(
+                "SELECT m.group_id FROM media_group_members m JOIN kb_document_cards c ON m.file_hash = c.file_hash WHERE c.title LIKE '%球场围网前挥手（11月12日）' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let squat_gid: String = conn
+            .query_row(
+                "SELECT m.group_id FROM media_group_members m JOIN kb_document_cards c ON m.file_hash = c.file_hash WHERE c.title LIKE '%球场围网前蹲姿留影（11月12日）' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(wave_gid, squat_gid);
+
+        // 验证组内切换最佳帧在真实数据上正常工作
+        let grp = MeshDatabase::get_media_group_by_id(&conn, &wave_gid).unwrap().unwrap();
+        let alt_hash = grp
+            .members
+            .iter()
+            .find(|m| m.role == "alternate")
+            .unwrap()
+            .file_hash
+            .clone();
+        let swapped = MeshDatabase::set_media_group_primary(&conn, &wave_gid, &alt_hash).unwrap();
+        assert_eq!(swapped.primary_hash, alt_hash);
+        println!("Dry-run set_media_group_primary OK on group {}", wave_gid);
     }
 }

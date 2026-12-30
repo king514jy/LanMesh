@@ -1,9 +1,13 @@
 use crate::state::DaemonState;
 use axum::{
-    extract::State,
-    http::StatusCode,
-    response::Json,
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Json, Response,
+    },
 };
+use futures_util::stream;
 use mesh_core::{
     chunk_document_markdown, inspect_document_with_options, read_chunks_with_budget,
     read_lines_with_budget, search_in_document, DocChunk, KbDigestDto, KbDocumentCardDto,
@@ -13,9 +17,59 @@ use mesh_protocol::rest::ApiResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+/// Streamable HTTP 会话表（记录 Mcp-Session-Id 及最近活跃时间）
+static MCP_SESSIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+/// Legacy HTTP+SSE (2024-11-05) 会话表：sessionId -> SSE 响应发送端
+static LEGACY_SSE_SESSIONS: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
+    OnceLock::new();
+
+struct LegacySseSessionGuard {
+    session_id: String,
+}
+
+impl Drop for LegacySseSessionGuard {
+    fn drop(&mut self) {
+        if let Some(map) = LEGACY_SSE_SESSIONS.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+fn register_mcp_session() -> String {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let map = MCP_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let now = Instant::now();
+        if guard.len() > 1024 {
+            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+            if guard.len() > 1024 {
+                guard.clear();
+            }
+        }
+        guard.insert(session_id.clone(), now);
+    }
+    session_id
+}
+
+fn touch_mcp_session(session_id: &str) {
+    if let Some(map) = MCP_SESSIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            if let Some(ts) = guard.get_mut(session_id) {
+                *ts = Instant::now();
+            }
+        }
+    }
+}
 
 /// 大文档切片内存缓存（按 file_hash 缓存，避免 WorkBuddy 连续翻页时重复全量切片）
 static CHUNK_CACHE: OnceLock<Mutex<HashMap<String, Vec<DocChunk>>>> = OnceLock::new();
@@ -281,14 +335,30 @@ async fn maybe_proxy_to_peer(
 }
 
 /// POST /mcp - 标准 MCP JSON-RPC 2.0 Streamable HTTP 网关端点
-pub async fn mcp_rpc_handler(
-    State(state): State<Arc<DaemonState>>,
-    Json(req): Json<JsonRpcRequest>,
-) -> (StatusCode, Json<JsonRpcResponse>) {
-    match req.method.as_str() {
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    match params.get("protocolVersion").and_then(|v| v.as_str()) {
+        Some("2025-06-18") => "2025-06-18",
+        Some("2025-03-26") => "2025-03-26",
+        Some("2024-11-05") => "2024-11-05",
+        _ => "2025-03-26",
+    }
+}
+
+async fn process_single_jsonrpc(
+    state: Arc<DaemonState>,
+    req: JsonRpcRequest,
+) -> (Option<JsonRpcResponse>, bool) {
+    let is_initialize = req.method == "initialize";
+    // JSON-RPC 2.0 规范：无 id 字段视为 Notification，不返回响应体
+    if req.id.is_none() {
+        return (None, false);
+    }
+
+    let resp = match req.method.as_str() {
         "initialize" => {
+            let protocol_version = negotiate_protocol_version(&req.params);
             let res = json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": protocol_version,
                 "capabilities": {
                     "tools": { "listChanged": false }
                 },
@@ -297,15 +367,20 @@ pub async fn mcp_rpc_handler(
                     "version": env!("CARGO_PKG_VERSION")
                 }
             });
-            (StatusCode::OK, Json(JsonRpcResponse::ok(req.id, res)))
+            JsonRpcResponse::ok(req.id, res)
         }
-        "notifications/initialized" | "ping" => {
-            (StatusCode::OK, Json(JsonRpcResponse::ok(req.id, json!({}))))
+        "notifications/initialized" | "ping" | "logging/setLevel" => {
+            JsonRpcResponse::ok(req.id, json!({}))
         }
         "tools/list" => {
             let res = json!({ "tools": mcp_tool_definitions() });
-            (StatusCode::OK, Json(JsonRpcResponse::ok(req.id, res)))
+            JsonRpcResponse::ok(req.id, res)
         }
+        "resources/list" => JsonRpcResponse::ok(req.id, json!({ "resources": [] })),
+        "resources/templates/list" => {
+            JsonRpcResponse::ok(req.id, json!({ "resourceTemplates": [] }))
+        }
+        "prompts/list" => JsonRpcResponse::ok(req.id, json!({ "prompts": [] })),
         "tools/call" => {
             let tool_name = req
                 .params
@@ -319,41 +394,265 @@ pub async fn mcp_rpc_handler(
                 .unwrap_or_else(|| json!({}));
 
             if tool_name.is_empty() {
+                JsonRpcResponse::err(req.id, -32602, "Missing tool name")
+            } else {
+                info!("[MCP_HARNESS] tools/call -> {}", tool_name);
+                let outcome = dispatch_mcp_tool(state, tool_name, arguments).await;
+                let payload = match outcome {
+                    Ok(data) => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string())
+                        }],
+                        "isError": false
+                    }),
+                    Err(err_msg) => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": err_msg
+                        }],
+                        "isError": true
+                    }),
+                };
+                JsonRpcResponse::ok(req.id, payload)
+            }
+        }
+        other => JsonRpcResponse::err(
+            req.id,
+            -32601,
+            format!("Method not found: {}", other),
+        ),
+    };
+
+    (Some(resp), is_initialize)
+}
+
+async fn process_jsonrpc_payload(
+    state: Arc<DaemonState>,
+    body: Value,
+) -> (Option<Value>, Option<String>) {
+    let mut new_session_id: Option<String> = None;
+
+    match body {
+        Value::Object(_) => match serde_json::from_value::<JsonRpcRequest>(body) {
+            Ok(req) => {
+                let (resp_opt, is_init) = process_single_jsonrpc(state, req).await;
+                if is_init {
+                    new_session_id = Some(register_mcp_session());
+                }
+                let val = resp_opt.map(|r| serde_json::to_value(r).unwrap_or(Value::Null));
+                (val, new_session_id)
+            }
+            Err(e) => (
+                Some(
+                    serde_json::to_value(JsonRpcResponse::err(
+                        None,
+                        -32600,
+                        format!("Invalid Request: {}", e),
+                    ))
+                    .unwrap_or(Value::Null),
+                ),
+                None,
+            ),
+        },
+        Value::Array(items) => {
+            if items.is_empty() {
                 return (
-                    StatusCode::OK,
-                    Json(JsonRpcResponse::err(req.id, -32602, "Missing tool name")),
+                    Some(
+                        serde_json::to_value(JsonRpcResponse::err(
+                            None,
+                            -32600,
+                            "Invalid Request: empty batch",
+                        ))
+                        .unwrap_or(Value::Null),
+                    ),
+                    None,
                 );
             }
-
-            info!("[MCP_HARNESS] tools/call -> {}", tool_name);
-            let outcome = dispatch_mcp_tool(state, tool_name, arguments).await;
-            let payload = match outcome {
-                Ok(data) => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string())
-                    }],
-                    "isError": false
-                }),
-                Err(err_msg) => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": err_msg
-                    }],
-                    "isError": true
-                }),
-            };
-            (StatusCode::OK, Json(JsonRpcResponse::ok(req.id, payload)))
+            let mut responses = Vec::new();
+            for item in items {
+                match serde_json::from_value::<JsonRpcRequest>(item) {
+                    Ok(req) => {
+                        let (resp_opt, is_init) =
+                            process_single_jsonrpc(state.clone(), req).await;
+                        if is_init && new_session_id.is_none() {
+                            new_session_id = Some(register_mcp_session());
+                        }
+                        if let Some(resp) = resp_opt {
+                            responses.push(serde_json::to_value(resp).unwrap_or(Value::Null));
+                        }
+                    }
+                    Err(e) => {
+                        responses.push(
+                            serde_json::to_value(JsonRpcResponse::err(
+                                None,
+                                -32600,
+                                format!("Invalid Request: {}", e),
+                            ))
+                            .unwrap_or(Value::Null),
+                        );
+                    }
+                }
+            }
+            if responses.is_empty() {
+                (None, new_session_id)
+            } else {
+                (Some(Value::Array(responses)), new_session_id)
+            }
         }
-        other => (
-            StatusCode::OK,
-            Json(JsonRpcResponse::err(
-                req.id,
-                -32601,
-                format!("Method not found: {}", other),
-            )),
+        _ => (
+            Some(
+                serde_json::to_value(JsonRpcResponse::err(
+                    None,
+                    -32600,
+                    "Invalid Request",
+                ))
+                .unwrap_or(Value::Null),
+            ),
+            None,
         ),
     }
+}
+
+fn attach_session_header(resp: &mut Response, session_id: Option<&str>) {
+    if let Some(sid) = session_id {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("mcp-session-id"), val);
+        }
+    }
+}
+
+pub async fn mcp_rpc_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        touch_mcp_session(sid);
+    }
+
+    let (response_opt, new_session_id) = process_jsonrpc_payload(state, body).await;
+
+    let Some(response_val) = response_opt else {
+        let mut resp = StatusCode::ACCEPTED.into_response();
+        attach_session_header(&mut resp, new_session_id.as_deref());
+        return resp;
+    };
+
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let wants_sse_only = accept.contains("text/event-stream")
+        && !accept.contains("application/json")
+        && !accept.contains("*/*");
+
+    let mut resp = if wants_sse_only {
+        let json_text = serde_json::to_string(&response_val).unwrap_or_else(|_| "{}".to_string());
+        let event = Event::default().event("message").data(json_text);
+        Sse::new(stream::once(async move { Ok::<Event, Infallible>(event) })).into_response()
+    } else {
+        (StatusCode::OK, Json(response_val)).into_response()
+    };
+
+    attach_session_header(&mut resp, new_session_id.as_deref());
+    resp
+}
+
+/// Streamable HTTP GET /mcp：保持 SSE 长连接通道（15s 心跳保活）
+pub async fn mcp_sse_stream_handler(headers: HeaderMap) -> Response {
+    if let Some(accept_raw) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        let accept = accept_raw.trim().to_ascii_lowercase();
+        if !accept.is_empty() && !accept.contains("text/event-stream") && !accept.contains("*/*") {
+            return StatusCode::NOT_ACCEPTABLE.into_response();
+        }
+    }
+
+    Sse::new(stream::pending::<Result<Event, Infallible>>())
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
+/// Streamable HTTP DELETE /mcp：显式关闭并清理会话
+pub async fn mcp_delete_session_handler(headers: HeaderMap) -> StatusCode {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(map) = MCP_SESSIONS.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(sid);
+            }
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// Legacy HTTP+SSE (2024-11-05) GET /mcp/sse：建立 SSE 流并推送 endpoint 事件
+pub async fn mcp_legacy_sse_handler() -> impl IntoResponse {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+
+    let map = LEGACY_SSE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(session_id.clone(), tx);
+    }
+
+    let guard = LegacySseSessionGuard { session_id };
+    let sse_stream = stream::unfold((rx, guard, false), |(mut rx, guard, sent_endpoint)| async move {
+        if !sent_endpoint {
+            let endpoint = format!("/mcp/messages?sessionId={}", guard.session_id);
+            let event = Event::default().event("endpoint").data(endpoint);
+            return Some((Ok::<Event, Infallible>(event), (rx, guard, true)));
+        }
+
+        rx.recv().await.map(|msg| {
+            let event = Event::default().event("message").data(msg);
+            (Ok::<Event, Infallible>(event), (rx, guard, true))
+        })
+    });
+
+    Sse::new(sse_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+}
+
+/// Legacy HTTP+SSE (2024-11-05) POST /mcp/messages?sessionId=...：接收 JSON-RPC 并通过 SSE 推送结果
+pub async fn mcp_legacy_messages_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let Some(session_id) = params.get("sessionId").or_else(|| params.get("session_id")) else {
+        return StatusCode::BAD_REQUEST;
+    };
+
+    let tx = {
+        let Some(map) = LEGACY_SSE_SESSIONS.get() else {
+            return StatusCode::NOT_FOUND;
+        };
+        let Ok(guard) = map.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        };
+        guard.get(session_id).cloned()
+    };
+
+    let Some(tx) = tx else {
+        return StatusCode::NOT_FOUND;
+    };
+
+    let (response_opt, _) = process_jsonrpc_payload(state, body).await;
+    if let Some(response_val) = response_opt {
+        if let Ok(payload) = serde_json::to_string(&response_val) {
+            let _ = tx.send(payload);
+        }
+    }
+
+    StatusCode::ACCEPTED
 }
 
 /// 声明全部 15 个 LanMesh 标准 MCP 工具的 JSON Schema
@@ -399,12 +698,18 @@ fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "搜索关键词或完整自然语言问题" },
+                    "query": { "type": "string", "description": "搜索关键词或完整自然语言问题（若已传 date_from/date_to/person/topic_id 或 burst_filter='burst_best_only'，可省略或传 '*'）" },
                     "device_id": { "type": "string", "description": "可选，默认 'all'（聚合搜索本机与局域网所有在线设备）；传 'local' 仅搜本机，或指定某台设备的 device_id" },
                     "media_type": { "type": "string", "enum": ["all", "doc", "image", "video"], "description": "可选，按媒体类型筛选，默认 'all'（文档+图片+视频一起搜）" },
+                    "burst_filter": { "type": "string", "enum": ["curated", "burst_best_only", "all"], "description": "可选，连拍组过滤模式：'curated'（默认，返回连拍代表+独立单张，折叠备选）、'burst_best_only'（仅返回连拍组内唯一「精选」代表帧）、'all'（展开全部帧并附带组关系）" },
+                    "collapse_bursts": { "type": "boolean", "description": "可选，是否将命中的连拍备选帧自动折叠归并到其代表卡（curated/burst_best_only 默认 true，all 默认 false）" },
+                    "date_from": { "type": "string", "description": "可选，起始拍摄/修改日期（如 '2026-11-01' 或 Unix 秒/毫秒时间戳）" },
+                    "date_to": { "type": "string", "description": "可选，截止拍摄/修改日期（含当天，如 '2026-11-30' 或 Unix 秒/毫秒时间戳）" },
+                    "person": { "type": "string", "description": "可选，按人物姓名/标签精确过滤（如 '秦逍悦'、'陈媚'）" },
+                    "topic_id": { "type": "string", "description": "可选，限定主题 ID 或主题名称关键词" },
                     "limit": { "type": "integer", "description": "最多返回条数，默认 15，最大 50" }
                 },
-                "required": ["query"]
+                "required": []
             }
         },
         {
@@ -520,7 +825,7 @@ fn mcp_tool_definitions() -> Value {
     tools.extend([
         json!({
             "name": "lanmesh_next_organize_batch",
-            "description": "服务端发工单：精准返回下一批尚未整理（无知识卡片）的文档/图片/视频清单、整体整理进度以及现有主题列表，自动过滤系统噪音与小图标，天然支持去重与断点续传。",
+            "description": "服务端发工单：精准返回下一批尚未整理（无知识卡片）的文档/图片/视频清单、整体整理进度以及现有主题列表，自动过滤系统噪音与小图标，天然支持去重与断点续传。图片工单按真实拍摄时间排序，并将同目录相近时间的疑似连拍预先聚为 candidate_groups 且整组不拆包派发，方便 AI 组内择优。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -536,14 +841,19 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "lanmesh_prepare_media_visual",
-            "description": "为指定图片或视频按需准备 AI 可直接读取的标准 .jpg/.png 轻量视觉文件（图片复用缓存或缩放至 1024px，视频按 5 档时长自适应抽帧拼成 1x1/2x3/3x3/4x3/4x4 故事板），写入独立临时缓存不污染相册缩略图。支持传 file_hash，或直接传 session_id / plugin_id 读取当前已打开的插件窗口图片。",
+            "description": "为指定图片或视频按需准备 AI 可直接读取的标准 .jpg/.png 轻量视觉文件（图片复用缓存或缩放至 1024px，视频按 5 档时长自适应抽帧拼成 1x1/2x3/3x3/4x3/4x4 故事板）。支持传 file_hashes 数组（2~9 张）一次拼成带 01..0N 角标的对比图（Contact Sheet）供同屏连拍择优；也支持传单个 file_hash，或 session_id / plugin_id 读取当前已打开的插件窗口图片。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_hash": { "type": "string", "description": "可选：图片或视频的 file_hash（来自 lanmesh_next_organize_batch 或 lanmesh_search_kb）" },
+                    "file_hash": { "type": "string", "description": "可选：单张图片或视频的 file_hash（来自 lanmesh_next_organize_batch 或 lanmesh_search_kb）" },
+                    "file_hashes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：传入 2~9 张图片的 file_hash，服务端自动拼成一张带 01..0N 左上角标号的 2x2/2x3/3x3 对比图（Contact Sheet），供同屏连拍择优或相似图核验"
+                    },
                     "session_id": { "type": "string", "description": "可选：已打开的插件窗口会话 ID（来自 lanmesh_list_plugins 的 active_sessions），可直接读取当前编辑窗图片" },
                     "plugin_id": { "type": "string", "description": "可选：插件 ID（如 'com.lanmesh.image-editor'），自动读取该插件最新打开窗口的当前图片" },
-                    "with_grid": { "type": "boolean", "description": "可选：是否在临时预览图上叠加 10%~90% 构图刻度线与数字标尺（仅对图片生效，裁剪构图时建议设为 true）" },
+                    "with_grid": { "type": "boolean", "description": "可选：是否在临时预览图上叠加 10%~90% 构图刻度线与数字标尺（仅对单张图片生效，裁剪构图时建议设为 true）" },
                     "device_id": { "type": "string", "description": "可选，目标设备 ID；远端设备会在对端本地抽帧并仅回传轻量图" }
                 },
                 "required": []
@@ -551,7 +861,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "lanmesh_submit_organize_result",
-            "description": "强 Schema 收作业：批量提交 AI 整理结果（支持文档、图片、视频：跳过噪音或提交精读卡片、主题归属、实体标签与关联资产），由 Rust 在单一原子事务中落库并同步写入统一全文与段落检索索引。",
+            "description": "强 Schema 收作业：批量提交 AI 整理结果（支持文档、图片、视频：跳过噪音或提交精读卡片、主题归属、实体标签与连拍择优组）。对于同机位/同姿势连拍组，AI 只需对唯一最佳代表帧填写完整 title/summary/key_takeaways/entities 并附带 burst_alternates（或在备选帧填 burst_primary_hash），服务端将在单一原子事务内自动复用文案、生成「（备选N）」标题、派生「精选/连拍代表/连拍备选/连拍」标签并保证单张照片绝不误标「精选」。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -568,16 +878,30 @@ fn mcp_tool_definitions() -> Value {
                                 "action": { "type": "string", "enum": ["card", "skip"], "description": "'card' 表示写入知识卡片，'skip' 表示标记为非核心噪音跳过" },
                                 "media_type": { "type": "string", "enum": ["doc", "image", "video"], "description": "可选，资产类型（图片填 'image'，视频填 'video'，文档省略或填 'doc'）" },
                                 "taken_at_display": { "type": "string", "description": "可选，图片/视频的真实拍摄时间（来自 lanmesh_prepare_media_visual）" },
-                                "title": { "type": "string", "description": "资产标题（action='card' 时推荐填写）" },
-                                "summary": { "type": "string", "description": "融会贯通后的核心总结或画面/视频纪实描述（action='card' 时必填）" },
+                                "title": { "type": "string", "description": "资产标题（代表卡或独立卡片推荐填写；连拍备选帧可省略由服务端自动拼接「（备选N）」）" },
+                                "summary": { "type": "string", "description": "融会贯通后的核心总结或画面/视频纪实描述（代表卡或独立卡片必填；连拍备选帧可省略由服务端自动复用）" },
                                 "key_takeaways": { "type": "array", "items": { "type": "string" }, "description": "关键结论要点或画面细节列表" },
-                                "entities": { "type": "array", "items": { "type": "string" }, "description": "核心实体/场景/人物标签列表（自动构建知识关联）" },
+                                "entities": { "type": "array", "items": { "type": "string" }, "description": "核心实体/场景/人物标签列表（无需手填 精选/连拍代表/连拍备选，服务端按组角色自动派生）" },
                                 "triage_intent": { "type": "string", "description": "可选，资产意图/类型（如 方案设计、现场照片、产品演示视频）" },
                                 "topic_id": { "type": "string", "description": "可选，复用现有主题 ID" },
                                 "topic_name": { "type": "string", "description": "可选，归属主题名称（如不存在将自动创建）" },
                                 "topic_category": { "type": "string", "description": "可选，主题分类（如 业务方案、研发技术、活动素材、日常资料）" },
                                 "topic_summary": { "type": "string", "description": "可选，主题一句话简介" },
                                 "related_hashes": { "type": "array", "items": { "type": "string" }, "description": "可选，与本篇强关联的其他资产 file_hash 列表" },
+                                "burst_alternates": {
+                                    "type": "array",
+                                    "description": "可选，仅用于连拍组唯一最佳代表帧（精选）：列出同组其余备选帧，服务端将自动复用代表卡描述并编号「（备选N）」",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "file_hash": { "type": "string", "description": "备选帧 file_hash" },
+                                            "diff_note": { "type": "string", "description": "可选，备选帧简短差异备注（如 轻微闭眼、边缘略糊）" }
+                                        },
+                                        "required": ["file_hash"]
+                                    }
+                                },
+                                "burst_primary_hash": { "type": "string", "description": "可选，若按平铺条提交备选帧，填写所属代表卡的 file_hash，服务端将自动归组并复用代表卡描述" },
+                                "diff_note": { "type": "string", "description": "可选，配合 burst_primary_hash 使用的备选帧差异备注" },
                                 "skip_reason": { "type": "string", "description": "action='skip' 时的跳过原因（如 临时日志、软件小图标）" }
                             },
                             "required": ["file_hash", "action"]
@@ -585,6 +909,19 @@ fn mcp_tool_definitions() -> Value {
                     }
                 },
                 "required": ["items"]
+            }
+        }),
+        json!({
+            "name": "lanmesh_set_burst_primary",
+            "description": "切换指定连拍内容组的唯一最佳代表帧（「精选」/「连拍代表」），服务端原子互换角色、重排其余帧的「（备选N）」标题并同步知识卡片与检索索引。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "new_primary_hash": { "type": "string", "description": "要设为组内唯一最佳代表帧的 file_hash" },
+                    "group_id": { "type": "string", "description": "可选，连拍组 group_id；省略时自动根据 new_primary_hash 反查所属组" },
+                    "device_id": { "type": "string", "description": "可选，目标设备 ID" }
+                },
+                "required": ["new_primary_hash"]
             }
         }),
         json!({
@@ -769,6 +1106,7 @@ async fn dispatch_mcp_tool(
         "lanmesh_next_organize_batch" => tool_next_organize_batch(&state, &args),
         "lanmesh_prepare_media_visual" => tool_prepare_media_visual(state, &args).await,
         "lanmesh_submit_organize_result" => tool_submit_organize_result(state, &args),
+        "lanmesh_set_burst_primary" => tool_set_burst_primary(state, &args),
         "lanmesh_register_person" => tool_register_person(state, &args).await,
         "lanmesh_list_persons" => tool_list_persons(&state),
         "lanmesh_open_in_app" => tool_open_in_app(&state, &args),
@@ -1085,14 +1423,79 @@ fn tool_get_manifest(state: &DaemonState, args: &Value) -> Result<Value, String>
     }))
 }
 
+fn parse_date_bound(raw: &str, is_end: bool) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(num) = s.parse::<i64>() {
+        return Some(if num > 1_000_000_000_000 { num / 1000 } else { num });
+    }
+    let date_part = s.get(..10).unwrap_or(s);
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
+        let naive = if is_end {
+            d.and_hms_opt(23, 59, 59)?
+        } else {
+            d.and_hms_opt(0, 0, 0)?
+        };
+        use chrono::TimeZone;
+        return chrono::Local
+            .from_local_datetime(&naive)
+            .single()
+            .or_else(|| chrono::Local.from_local_datetime(&naive).earliest())
+            .map(|dt| dt.timestamp());
+    }
+    None
+}
+
+fn is_raw_photo_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw"
+    )
+}
+
+fn is_standard_photo_ext(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "heic" | "heif" | "png" | "webp")
+}
+
+fn extract_dir_and_stem(path: &str) -> (String, String, String) {
+    let p = std::path::Path::new(path);
+    let dir = p
+        .parent()
+        .map(|d| d.to_string_lossy().replace('\\', "/").to_lowercase())
+        .unwrap_or_default();
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    (dir, stem, ext)
+}
+
 async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, String> {
-    let query = args
+    let raw_query = args
         .get("query")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "query 不能为空".to_string())?
-        .to_string();
+        .unwrap_or("");
+    let date_from_raw = args.get("date_from").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let date_to_raw = args.get("date_to").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let date_from_ts = date_from_raw.as_deref().and_then(|s| parse_date_bound(s, false));
+    let date_to_ts = date_to_raw.as_deref().and_then(|s| parse_date_bound(s, true));
+    let person_filter = args
+        .get("person")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let topic_filter = args
+        .get("topic_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -1104,15 +1507,43 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".to_string());
-    // 默认搜全屋（本机 + 局域网所有在线设备）；仅当显式传 "local" 时才只搜本机
-    let search_all = args
-        .get("device_id")
+    let burst_filter = args
+        .get("burst_filter")
         .and_then(|v| v.as_str())
-        .map(|s| {
-            let t = s.trim();
-            t.is_empty() || t.eq_ignore_ascii_case("all")
-        })
-        .unwrap_or(true);
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| matches!(s.as_str(), "curated" | "burst_best_only" | "all"))
+        .unwrap_or_else(|| "curated".to_string());
+    let collapse_bursts = args
+        .get("collapse_bursts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| burst_filter != "all");
+    let has_structured_filter = date_from_ts.is_some()
+        || date_to_ts.is_some()
+        || person_filter.is_some()
+        || topic_filter.is_some()
+        || burst_filter == "burst_best_only";
+    if (raw_query.is_empty() || raw_query == "*") && !has_structured_filter {
+        return Err("query 不能为空（或至少提供一个 date_from/date_to/person/topic_id/burst_filter 结构化筛选条件）".to_string());
+    }
+    let query = if raw_query.is_empty() { "*".to_string() } else { raw_query.to_string() };
+    let is_wildcard_query = raw_query.is_empty() || raw_query == "*";
+    let fetch_limit = if has_structured_filter {
+        (limit * 4).clamp(40, 120)
+    } else if collapse_bursts || burst_filter != "all" {
+        (limit * 3).clamp(30, 90)
+    } else {
+        limit
+    };
+    // 默认搜全屋（本机 + 局域网所有在线设备）；仅当显式传 "local" 时才只搜本机
+    let search_all = !is_wildcard_query
+        && args
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let t = s.trim();
+                t.is_empty() || t.eq_ignore_ascii_case("all")
+            })
+            .unwrap_or(true);
 
     let (local_id, local_name) = {
         let cfg = state.config.lock().unwrap();
@@ -1121,11 +1552,42 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
 
     let conn_ref = state.content_read_conn.clone();
     let q_clone = query.clone();
-    // 优先走 SAG2 段落级 FTS5 检索（覆盖全篇大文档、无长度稀释、直接返回精确段落与行号）；若段落库尚未回填则平滑降级文档级检索
-    let (local_hits, chunk_evidence_map): (Vec<mesh_core::KbSearchResult>, HashMap<String, Vec<Value>>) =
+    // 优先走 SAG2 段落级 FTS5 检索（覆盖全篇大文档、无长度稀释、直接返回精确段落与行号）；纯结构化筛选（query 为空或 '*'）直接按拍摄/修改时间倒序取候选
+    let (raw_local_hits, mut chunk_evidence_map): (Vec<mesh_core::KbSearchResult>, HashMap<String, Vec<Value>>) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let conn = conn_ref.lock().unwrap();
-            let chunk_hits = MeshDatabase::search_kb_chunks(&conn, &q_clone, limit)
+            if is_wildcard_query {
+                let mut stmt = conn
+                    .prepare(
+                        r#"
+                        SELECT c.file_hash, c.title, c.format, c.preview
+                        FROM kb_document_contents c
+                        LEFT JOIN photo_metadata pm ON pm.file_hash = c.file_hash
+                        LEFT JOIN files f ON f.file_hash = c.file_hash
+                        GROUP BY c.file_hash
+                        ORDER BY COALESCE(pm.taken_at, f.modified_at, c.extracted_at) DESC
+                        LIMIT 150
+                        "#,
+                    )
+                    .map_err(|e| format!("结构化查询失败: {}", e))?;
+                let docs = stmt
+                    .query_map([], |r| {
+                        Ok(mesh_core::KbSearchResult {
+                            file_hash: r.get(0)?,
+                            title: r.get(1)?,
+                            format: r.get(2)?,
+                            preview: r.get(3)?,
+                            snippet: String::new(),
+                            score: 1.0,
+                            matched_hyperedges: Vec::new(),
+                        })
+                    })
+                    .map_err(|e| format!("结构化查询迭代失败: {}", e))?
+                    .flatten()
+                    .collect();
+                return Ok((docs, HashMap::new()));
+            }
+            let chunk_hits = MeshDatabase::search_kb_chunks(&conn, &q_clone, fetch_limit)
                 .map_err(|e| format!("段落检索失败: {}", e))?;
             if !chunk_hits.is_empty() {
                 let mut ev_map = HashMap::new();
@@ -1158,12 +1620,147 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
                 }
                 return Ok((docs, ev_map));
             }
-            let fallback = MeshDatabase::search_kb_documents(&conn, &q_clone, limit)
+            let fallback = MeshDatabase::search_kb_documents(&conn, &q_clone, fetch_limit)
                 .map_err(|e| format!("数据库检索失败: {}", e))?;
             Ok((fallback, HashMap::new()))
         })
         .await
         .map_err(|e| format!("检索任务失败: {}", e))??;
+
+    // 连拍组结构化折叠 + 多维结构化过滤（时间段/人物/主题/media_type）
+    let (local_hits, burst_groups_map) = {
+        let conn = state.content_read_conn.lock().unwrap();
+        let raw_hashes: Vec<String> = raw_local_hits.iter().map(|h| h.file_hash.clone()).collect();
+        let mut gmap = MeshDatabase::get_media_groups_map_for_hashes(&conn, &raw_hashes)
+            .unwrap_or_default();
+        let mut seen_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut collapsed: Vec<mesh_core::KbSearchResult> = Vec::with_capacity(raw_local_hits.len());
+
+        for h in raw_local_hits {
+            if let Some((grp, member)) = gmap.get(&h.file_hash).cloned() {
+                if member.role == "alternate" && (collapse_bursts || burst_filter != "all") {
+                    let ph = grp.primary_hash.clone();
+                    if seen_hashes.insert(ph.clone()) {
+                        if let Ok(Some(pdoc)) = MeshDatabase::get_kb_document(&conn, &ph) {
+                            collapsed.push(mesh_core::KbSearchResult {
+                                file_hash: ph,
+                                title: pdoc.title,
+                                format: pdoc.format,
+                                preview: pdoc.preview,
+                                snippet: h.snippet,
+                                score: h.score,
+                                matched_hyperedges: Vec::new(),
+                            });
+                        }
+                    }
+                } else if seen_hashes.insert(h.file_hash.clone()) {
+                    collapsed.push(h);
+                }
+            } else {
+                if burst_filter == "burst_best_only" {
+                    continue;
+                }
+                if seen_hashes.insert(h.file_hash.clone()) {
+                    collapsed.push(h);
+                }
+            }
+        }
+
+        let topic_like = topic_filter.as_ref().map(|t| format!("%{}%", t.to_lowercase()));
+        let mut filtered: Vec<mesh_core::KbSearchResult> = Vec::with_capacity(collapsed.len());
+        for h in collapsed {
+            if media_type_filter != "all" {
+                let fmt = h.format.to_lowercase();
+                let ok_mt = match media_type_filter.as_str() {
+                    "image" => fmt == "image",
+                    "video" => fmt == "video",
+                    "doc" => fmt != "image" && fmt != "video",
+                    _ => true,
+                };
+                if !ok_mt {
+                    continue;
+                }
+            }
+
+            if date_from_ts.is_some() || date_to_ts.is_some() {
+                let ts_opt: Option<i64> = conn
+                    .query_row(
+                        r#"
+                        SELECT COALESCE(
+                            (SELECT taken_at FROM photo_metadata WHERE file_hash = ?1),
+                            (SELECT modified_at FROM files WHERE file_hash = ?1 LIMIT 1),
+                            (SELECT extracted_at FROM kb_document_contents WHERE file_hash = ?1)
+                        )
+                        "#,
+                        rusqlite::params![&h.file_hash],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let Some(raw_ts) = ts_opt else {
+                    continue;
+                };
+                let ts_sec = if raw_ts > 1_000_000_000_000 { raw_ts / 1000 } else { raw_ts };
+                if let Some(df) = date_from_ts {
+                    if ts_sec < df {
+                        continue;
+                    }
+                }
+                if let Some(dt) = date_to_ts {
+                    if ts_sec > dt {
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(ref person_kw) = person_filter {
+                let card_match = MeshDatabase::get_document_card(&conn, &h.file_hash)
+                    .ok()
+                    .flatten()
+                    .map(|c| {
+                        c.entities
+                            .iter()
+                            .any(|e| e.to_lowercase().contains(person_kw))
+                            || c.title.to_lowercase().contains(person_kw)
+                    })
+                    .unwrap_or(false);
+                if !card_match && !h.title.to_lowercase().contains(person_kw) {
+                    continue;
+                }
+            }
+
+            if let (Some(ref tid), Some(ref tlike)) = (&topic_filter, &topic_like) {
+                let in_topic: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM kb_topic_members tm JOIN kb_topics t ON tm.topic_id = t.topic_id WHERE tm.file_hash = ?1 AND (tm.topic_id = ?2 OR LOWER(t.name) LIKE ?3) LIMIT 1",
+                        rusqlite::params![&h.file_hash, tid, tlike],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if !in_topic {
+                    continue;
+                }
+            }
+
+            filtered.push(h);
+            if filtered.len() >= limit {
+                break;
+            }
+        }
+
+        // 补齐可能因折叠引入的 primary_hash 组信息
+        let missing_hashes: Vec<String> = filtered
+            .iter()
+            .map(|h| h.file_hash.clone())
+            .filter(|fh| !gmap.contains_key(fh))
+            .collect();
+        if !missing_hashes.is_empty() {
+            if let Ok(extra) = MeshDatabase::get_media_groups_map_for_hashes(&conn, &missing_hashes) {
+                gmap.extend(extra);
+            }
+        }
+        (filtered, gmap)
+    };
 
     let local_hashes: Vec<String> = local_hits.iter().map(|h| h.file_hash.clone()).collect();
     let local_meta = lookup_file_meta_map(state, &local_hashes);
@@ -1171,7 +1768,7 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
     // 批量补齐：1) 段落级精准证据（若降级模式则用 search_in_document 补齐）；2) 已沉淀知识卡片与归属主题；3) SAG 1-Hop 超边关联文档
     let (evidence_map, card_map, topic_map, related_docs) = {
         let conn = state.content_read_conn.lock().unwrap();
-        let mut ev_map: HashMap<String, Vec<Value>> = chunk_evidence_map;
+        let mut ev_map: HashMap<String, Vec<Value>> = std::mem::take(&mut chunk_evidence_map);
         let mut c_map: HashMap<String, Value> = HashMap::new();
         let mut t_map: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -1379,6 +1976,38 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
                         json!(format!("{}/api/v1/files/{}/thumbnail", base_http, encoded_hash)),
                     );
                 }
+                if let Some((grp, member)) = burst_groups_map.get(&h.file_hash) {
+                    if member.role == "primary" {
+                        let alt_hashes: Vec<&str> = grp
+                            .members
+                            .iter()
+                            .filter(|gm| gm.role == "alternate")
+                            .map(|gm| gm.file_hash.as_str())
+                            .collect();
+                        m.insert(
+                            "burst_group".to_string(),
+                            json!({
+                                "group_id": grp.group_id,
+                                "role": "primary",
+                                "is_burst_best": true,
+                                "alternates_count": alt_hashes.len(),
+                                "alternate_hashes": alt_hashes,
+                            }),
+                        );
+                    } else {
+                        m.insert(
+                            "burst_group".to_string(),
+                            json!({
+                                "group_id": grp.group_id,
+                                "role": "alternate",
+                                "is_burst_best": false,
+                                "alt_index": member.alt_index,
+                                "primary_hash": grp.primary_hash,
+                                "diff_note": member.diff_note,
+                            }),
+                        );
+                    }
+                }
                 if !card_val.is_null() {
                     m.insert("card".to_string(), card_val);
                 }
@@ -1512,6 +2141,14 @@ async fn tool_search_kb(state: &DaemonState, args: &Value) -> Result<Value, Stri
     Ok(json!({
         "query": query,
         "media_type": media_type_filter,
+        "burst_filter": burst_filter,
+        "collapse_bursts": collapse_bursts,
+        "filters": {
+            "date_from": date_from_raw,
+            "date_to": date_to_raw,
+            "person": person_filter,
+            "topic_id": topic_filter,
+        },
         "total": aggregated.len(),
         "preview_gallery_url": preview_gallery_url,
         "unorganized_hint": {
@@ -2546,7 +3183,7 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             Vec::new()
         };
 
-        let mut raw_media: Vec<(String, String, String, String, i64, i64)> = Vec::new();
+        let mut raw_media: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<f64>, Option<f64>, Option<i64>)> = Vec::new();
         if want_images || want_videos {
             let mime_cond = match (want_images, want_videos) {
                 (true, true) => "(f.mime_type LIKE 'image/%' AND f.file_size >= 15360) OR (f.mime_type LIKE 'video/%' AND f.file_size > 0)",
@@ -2556,14 +3193,15 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             };
             let sql = format!(
                 r#"
-                SELECT f.file_hash, f.file_name, f.file_path, f.mime_type, f.file_size, f.modified_at
+                SELECT f.file_hash, f.file_name, f.file_path, f.mime_type, f.file_size, f.modified_at, pm.taken_at, pm.latitude, pm.longitude, pm.dhash
                 FROM files f
+                LEFT JOIN photo_metadata pm ON pm.file_hash = f.file_hash
                 WHERE ({})
                   AND (?2 IS NULL OR LOWER(REPLACE(f.file_path, '\', '/')) LIKE ?2)
                   AND (?3 IS NULL OR LOWER(REPLACE(f.file_path, '\', '/')) LIKE ?3)
                   AND NOT EXISTS (SELECT 1 FROM kb_document_cards k WHERE k.file_hash = f.file_hash)
                 GROUP BY f.file_hash
-                ORDER BY f.modified_at DESC
+                ORDER BY COALESCE(pm.taken_at, f.modified_at) DESC, f.file_name ASC
                 LIMIT ?1
                 "#,
                 mime_cond
@@ -2579,6 +3217,10 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
                             r.get::<_, i64>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, Option<f64>>(7)?,
+                            r.get::<_, Option<f64>>(8)?,
+                            r.get::<_, Option<i64>>(9)?,
                         ))
                     },
                 ) {
@@ -2727,36 +3369,219 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
         }
     }
 
-    for (file_hash, file_name, path, mime_type, size_bytes, modified_at) in raw_media {
-        if items.len() >= batch_size {
-            break;
+    // 轻量预聚类：先过滤噪音并自动配对 Live Photo（同目录同名 <=20MB 短视频）与 RAW+JPG，再按拍摄时间+同目录（<=10秒）或 dHash 视觉相似度（<=10）聚成候选连拍组
+    let raw_filtered_media: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<f64>, Option<f64>, Option<i64>)> = raw_media
+        .into_iter()
+        .filter(|(_, _, path, _, _, _, _, _, _, _)| {
+            if is_noisy_media_path(path) {
+                return false;
+            }
+            if let Some(ref prefix) = dir_prefix {
+                if !path_matches_prefix(path, prefix) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let mut standard_photo_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for (_, _, path, mime_type, _, _, _, _, _, _) in &raw_filtered_media {
+        if mime_type.starts_with("image/") {
+            let (dir, stem, ext) = extract_dir_and_stem(path);
+            if !stem.is_empty() && is_standard_photo_ext(&ext) {
+                standard_photo_keys.insert((dir, stem));
+            }
         }
-        if is_noisy_media_path(&path) {
-            continue;
-        }
-        if let Some(ref prefix) = dir_prefix {
-            if !path_matches_prefix(&path, prefix) {
+    }
+
+    let mut paired_companions_map: HashMap<(String, String), Vec<Value>> = HashMap::new();
+    let mut filtered_media: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<f64>, Option<f64>, Option<i64>)> =
+        Vec::with_capacity(raw_filtered_media.len());
+    for mut item_tuple in raw_filtered_media {
+        let (ref fh, ref fname, ref path, ref mime_type, size_bytes, _, _, _, _, ref mut dhash_opt) = item_tuple;
+        let (dir, stem, ext) = extract_dir_and_stem(path);
+        let key = (dir, stem);
+        if standard_photo_keys.contains(&key) {
+            if mime_type.starts_with("video/") && size_bytes <= 20_971_520 {
+                paired_companions_map
+                    .entry(key)
+                    .or_default()
+                    .push(json!({
+                        "file_hash": fh,
+                        "file_name": fname,
+                        "kind": "live_photo_video",
+                        "size_bytes": size_bytes,
+                    }));
+                continue;
+            }
+            if mime_type.starts_with("image/") && is_raw_photo_ext(&ext) {
+                paired_companions_map
+                    .entry(key)
+                    .or_default()
+                    .push(json!({
+                        "file_hash": fh,
+                        "file_name": fname,
+                        "kind": "raw_companion",
+                        "size_bytes": size_bytes,
+                    }));
                 continue;
             }
         }
-        let mtype = if mime_type.starts_with("video/") { "video" } else { "image" };
-        let taken_at_display = mesh_core::resolve_real_taken_date(
-            std::path::Path::new(&path),
-            None,
-            modified_at,
-        );
-        items.push(json!({
-            "file_hash": file_hash,
-            "media_type": mtype,
-            "title": file_name,
-            "format": mtype,
-            "mime_type": mime_type,
-            "path": path,
-            "size_bytes": size_bytes,
-            "modified_at": modified_at,
-            "modified_at_iso": format_timestamp_iso(modified_at),
-            "taken_at_display": taken_at_display,
-        }));
+        // 若尚无 dHash 且已有缩略图缓存，顺手计算 64-bit dHash 并懒回填
+        if mime_type.starts_with("image/") && dhash_opt.is_none() {
+            let thumb_p = state.thumbnails.get_thumbnail_path(fh);
+            let hd_p = state.thumbnails.get_hd_thumbnail_path(fh);
+            let src_p = if thumb_p.exists() {
+                Some(thumb_p)
+            } else if hd_p.exists() {
+                Some(hd_p)
+            } else {
+                None
+            };
+            if let Some(p) = src_p {
+                if let Some(dh) = mesh_core::compute_dhash_from_path(&p) {
+                    *dhash_opt = Some(dh);
+                    if let Ok(conn) = state.content_conn.try_lock() {
+                        let _ = MeshDatabase::update_photo_dhash(&conn, fh, dh);
+                    }
+                }
+            }
+        }
+        filtered_media.push(item_tuple);
+    }
+
+    let norm_ts_sec = |ts: i64| -> i64 {
+        if ts > 1_000_000_000_000 { ts / 1000 } else { ts }
+    };
+    let norm_parent_dir = |p: &str| -> String {
+        std::path::Path::new(p)
+            .parent()
+            .map(|d| d.to_string_lossy().replace('\\', "/").to_lowercase())
+            .unwrap_or_default()
+    };
+
+    let mut media_clusters: Vec<Vec<usize>> = Vec::new();
+    for (idx, (_, _, path, mime_type, _, modified_at, taken_at, _, _, cur_dhash)) in filtered_media.iter().enumerate() {
+        let is_image = !mime_type.starts_with("video/");
+        let cur_ts = norm_ts_sec(taken_at.unwrap_or(*modified_at));
+        let cur_dir = norm_parent_dir(path);
+
+        let join_prev = if is_image {
+            if let Some(last_cluster) = media_clusters.last() {
+                if let Some(&prev_idx) = last_cluster.last() {
+                    let (_, _, prev_path, prev_mime, _, prev_mod, prev_taken, _, _, prev_dhash) = &filtered_media[prev_idx];
+                    if !prev_mime.starts_with("video/") {
+                        let prev_ts = norm_ts_sec(prev_taken.unwrap_or(*prev_mod));
+                        let prev_dir = norm_parent_dir(prev_path);
+                        let time_close = (prev_ts - cur_ts).abs() <= 10;
+                        let visual_close = match (prev_dhash, cur_dhash) {
+                            (Some(d1), Some(d2)) => mesh_core::dhash_hamming_distance(*d1, *d2) <= 10,
+                            _ => false,
+                        };
+                        cur_dir == prev_dir && (time_close || visual_close)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if join_prev {
+            if let Some(last_cluster) = media_clusters.last_mut() {
+                last_cluster.push(idx);
+            }
+        } else {
+            media_clusters.push(vec![idx]);
+        }
+    }
+
+    let soft_cap = (batch_size + 8).min(38);
+    let mut candidate_groups_json: Vec<Value> = Vec::new();
+    let mut cand_seq = 0usize;
+
+    for cluster in media_clusters {
+        if items.len() >= batch_size {
+            break;
+        }
+        if cluster.len() > 1 && items.len() + cluster.len() > soft_cap && !items.is_empty() {
+            // 避免拆散候选连拍组：留待下一批整组下发
+            break;
+        }
+
+        let cand_group_id = if cluster.len() >= 2 {
+            cand_seq += 1;
+            let gid = format!("cand_{}", cand_seq);
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            let mut member_hashes: Vec<String> = Vec::with_capacity(cluster.len());
+            for &idx in &cluster {
+                let (fh, _, _, _, _, mod_at, taken_at, _, _, _) = &filtered_media[idx];
+                let ts = norm_ts_sec(taken_at.unwrap_or(*mod_at));
+                min_ts = min_ts.min(ts);
+                max_ts = max_ts.max(ts);
+                member_hashes.push(fh.clone());
+            }
+            candidate_groups_json.push(json!({
+                "candidate_group_id": gid,
+                "count": cluster.len(),
+                "time_span_secs": (max_ts - min_ts).max(0),
+                "member_hashes": member_hashes,
+            }));
+            Some(gid)
+        } else {
+            None
+        };
+
+        for idx in cluster {
+            let (file_hash, file_name, path, mime_type, size_bytes, modified_at, taken_at, lat_opt, lon_opt, _) =
+                &filtered_media[idx];
+            let mtype = if mime_type.starts_with("video/") { "video" } else { "image" };
+            let taken_at_display = mesh_core::resolve_real_taken_date(
+                std::path::Path::new(path),
+                *taken_at,
+                *modified_at,
+            );
+            let location_hint = match (lat_opt, lon_opt) {
+                (Some(lat), Some(lon)) => mesh_core::resolve_offline_location_hint(*lat, *lon),
+                _ => None,
+            };
+            let mut item_obj = json!({
+                "file_hash": file_hash,
+                "media_type": mtype,
+                "title": file_name,
+                "format": mtype,
+                "mime_type": mime_type,
+                "path": path,
+                "size_bytes": size_bytes,
+                "modified_at": modified_at,
+                "modified_at_iso": format_timestamp_iso(*modified_at),
+                "taken_at": taken_at,
+                "taken_at_display": taken_at_display,
+            });
+            if let (Some(ref loc), Some(obj)) = (&location_hint, item_obj.as_object_mut()) {
+                obj.insert("location_hint".to_string(), json!(loc));
+            }
+            if let (Some(ref gid), Some(obj)) = (&cand_group_id, item_obj.as_object_mut()) {
+                obj.insert("candidate_group_id".to_string(), json!(gid));
+            }
+            if mtype == "image" {
+                let (dir, stem, _) = extract_dir_and_stem(path);
+                if let Some(companions) = paired_companions_map.get(&(dir, stem)) {
+                    if let Some(obj) = item_obj.as_object_mut() {
+                        obj.insert("paired_companions".to_string(), json!(companions));
+                    }
+                }
+            }
+            items.push(item_obj);
+        }
     }
 
     for (vhash, mid, mname, proto, file_name, rel_path, mime_type, size_bytes, modified_at) in mounted_media_candidates {
@@ -2830,6 +3655,7 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             "videos_remaining": videos_remaining,
         },
         "existing_topics": topics_json,
+        "candidate_groups": candidate_groups_json,
         "batch_size": items.len(),
         "has_more": has_more,
         "items": items,
@@ -2862,6 +3688,128 @@ async fn tool_prepare_media_visual(state: Arc<DaemonState>, args: &Value) -> Res
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+
+    // 批量拼图对比模式（Contact Sheet）：传入 2~9 个 file_hashes，服务端拼出带 01..0N 角标的单张对比图
+    if let Some(raw_arr) = args.get("file_hashes").and_then(|v| v.as_array()) {
+        let mut target_hashes: Vec<String> = Vec::new();
+        for v in raw_arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !target_hashes.iter().any(|x| x == s) {
+                    target_hashes.push(s.to_string());
+                    if target_hashes.len() >= 9 {
+                        break;
+                    }
+                }
+            }
+        }
+        if target_hashes.len() >= 2 {
+            let records: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<u32>, Option<u32>, Option<PathBuf>)> = {
+                let conn = state.content_read_conn.lock().unwrap();
+                let mut out = Vec::with_capacity(target_hashes.len());
+                for fh in &target_hashes {
+                    if let Ok(row) = conn.query_row(
+                        r#"
+                        SELECT f.file_path, f.file_name, f.mime_type, f.file_size, f.modified_at, pm.taken_at, pm.width, pm.height
+                        FROM files f
+                        LEFT JOIN photo_metadata pm ON pm.file_hash = f.file_hash
+                        WHERE f.file_hash = ?1 AND f.mime_type LIKE 'image/%'
+                        LIMIT 1
+                        "#,
+                        rusqlite::params![fh],
+                        |r| {
+                            Ok((
+                                fh.clone(),
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                                r.get::<_, Option<i64>>(5)?,
+                                r.get::<_, Option<u32>>(6)?,
+                                r.get::<_, Option<u32>>(7)?,
+                            ))
+                        },
+                    ) {
+                        let hd_path = state.thumbnails.get_hd_thumbnail_path(fh);
+                        let hd_opt = if hd_path.exists() { Some(hd_path) } else { None };
+                        out.push((
+                            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, hd_opt,
+                        ));
+                    }
+                }
+                out
+            };
+
+            if records.len() < 2 {
+                return Err("批量拼图对比至少需要 2 张有效的本地图片（file_hashes）".to_string());
+            }
+
+            let cache_key: String = records
+                .iter()
+                .map(|r| &r.0[..r.0.len().min(6)])
+                .collect::<Vec<_>>()
+                .join("_");
+
+            let (sheet, slots_json) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let mut prep_inputs: Vec<(PathBuf, u8)> = Vec::with_capacity(records.len());
+                let mut slots: Vec<Value> = Vec::with_capacity(records.len());
+                for (idx, (fh, fpath, fname, mime_type, size_bytes, modified_at, taken_at, w, h, hd_opt)) in
+                    records.into_iter().enumerate()
+                {
+                    let slot_num = (idx + 1) as u8;
+                    let p = PathBuf::from(&fpath);
+                    let prep = mesh_core::prepare_image_visual(
+                        &p,
+                        &fh,
+                        &mime_type,
+                        hd_opt.as_deref(),
+                        modified_at,
+                    )
+                    .map_err(|e| format!("准备成员图 {} 失败: {}", fname, e))?;
+                    let taken_display =
+                        mesh_core::resolve_real_taken_date(&p, taken_at, modified_at);
+                    slots.push(json!({
+                        "slot": slot_num,
+                        "badge": format!("{:02}", slot_num),
+                        "file_hash": fh,
+                        "file_name": fname,
+                        "size_bytes": size_bytes,
+                        "width": w.unwrap_or(prep.width),
+                        "height": h.unwrap_or(prep.height),
+                        "taken_at": taken_at,
+                        "taken_at_display": taken_display,
+                    }));
+                    prep_inputs.push((prep.visual_path, slot_num));
+                }
+                let sheet = mesh_core::prepare_contact_sheet(&prep_inputs, &cache_key)
+                    .map_err(|e| format!("生成拼图对比卡失败: {}", e))?;
+                Ok((sheet, slots))
+            })
+            .await
+            .map_err(|e| format!("拼图任务失败: {}", e))??;
+
+            let mut out = json!({
+                "mode": "contact_sheet",
+                "grid_layout": sheet.grid_layout,
+                "slot_count": sheet.slot_count,
+                "visual_path": sheet.visual_path.to_string_lossy().to_string(),
+                "width": sheet.width,
+                "height": sheet.height,
+                "slots": slots_json,
+                "hint": "拼图每格左上角编号 01..0N 对应 slots 顺序；同屏比对选出唯一最佳帧后，调用 lanmesh_submit_organize_result 对最佳帧写完整描述并附带 burst_alternates 即可完成归组。",
+            });
+            if return_base64 {
+                if let Ok(bytes) = std::fs::read(&sheet.visual_path) {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("visual_base64".to_string(), json!(b64));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
 
     // 优先支持通过 session_id / plugin_id 直接读取当前已打开的插件窗口图片
     if session_id.is_some() || plugin_id.is_some() || file_hash_opt.is_none() {
@@ -3229,14 +4177,319 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
 
     let mut saved_cards = 0usize;
     let mut skipped_count = 0usize;
+    let mut burst_groups_committed = 0usize;
+    let mut burst_alternates_expanded = 0usize;
+    let mut paired_companions_archived = 0usize;
     let mut touched_topics: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut hyperedges_updated = 0usize;
+
+    // 预扫描平铺提交的备选帧（burst_primary_hash），统一归并到对应代表卡事务中处理
+    let mut flat_alts_by_primary: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    let mut flat_alt_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items {
+        let Some(fh) = item
+            .get("file_hash")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let action = item
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("card")
+            .trim()
+            .to_lowercase();
+        if action == "skip" {
+            continue;
+        }
+        if let Some(ph) = item
+            .get("burst_primary_hash")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != fh)
+        {
+            let diff_note = item
+                .get("diff_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            flat_alts_by_primary
+                .entry(ph.to_string())
+                .or_default()
+                .push((fh.to_string(), diff_note));
+            flat_alt_hashes.insert(fh.to_string());
+        }
+    }
 
     let remaining_count: i64 = {
         let mut conn = mesh_core::lock_conn_safe(&state.content_conn);
         let tx = conn
             .transaction()
             .map_err(|e| format!("开启事务失败: {}", e))?;
+
+        let lookup_media_sort_meta = |tx: &rusqlite::Transaction<'_>, fh: &str| -> (Option<i64>, String) {
+            let taken_at: Option<i64> = tx
+                .query_row(
+                    "SELECT taken_at FROM photo_metadata WHERE file_hash = ?1",
+                    rusqlite::params![fh],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let file_name: String = tx
+                .query_row(
+                    "SELECT file_name FROM files WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![fh],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            (taken_at, file_name)
+        };
+
+        let persist_card_and_index = |tx: &rusqlite::Transaction<'_>,
+                                      fh: &str,
+                                      card_title: &str,
+                                      summary: &str,
+                                      key_takeaways: &[String],
+                                      final_entities: &[String],
+                                      base_entities: &[String],
+                                      triage_intent: Option<&str>,
+                                      media_type_hint: Option<&str>,
+                                      taken_str: &str,
+                                      burst_primary_ref: Option<&str>,
+                                      diff_note: Option<&str>,
+                                      topic_id_opt: Option<&str>,
+                                      topic_name_opt: Option<&str>,
+                                      topic_category: &str,
+                                      topic_summary_opt: Option<&str>,
+                                      touched_topics: &mut std::collections::HashSet<String>,
+                                      hyperedges_updated: &mut usize|
+         -> Result<(), String> {
+            let card = KbDocumentCardDto {
+                file_hash: fh.to_string(),
+                title: card_title.to_string(),
+                executive_summary: summary.to_string(),
+                key_takeaways: key_takeaways.to_vec(),
+                entities: final_entities.to_vec(),
+                triage_intent: triage_intent.map(str::to_string),
+                reading_level: "deep".to_string(),
+                model_used: Some(model_used.clone()),
+                created_at: now_sec,
+                updated_at: now_sec,
+            };
+            MeshDatabase::upsert_document_card(tx, &card)
+                .map_err(|e| format!("写入知识卡片失败: {}", e))?;
+
+            let exists_in_kb: bool = tx
+                .query_row(
+                    "SELECT 1 FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![fh],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            let file_info: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT file_path, mime_type FROM files WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![fh],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            let inferred_fmt = media_type_hint
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| matches!(s.as_str(), "image" | "video" | "doc"))
+                .unwrap_or_else(|| {
+                    if let Some((_, ref mime)) = file_info {
+                        if mime.starts_with("video/") {
+                            "video".to_string()
+                        } else if mime.starts_with("image/") {
+                            "image".to_string()
+                        } else {
+                            "media".to_string()
+                        }
+                    } else {
+                        "media".to_string()
+                    }
+                });
+
+            let is_media_fmt = inferred_fmt == "image" || inferred_fmt == "video";
+            if !exists_in_kb || is_media_fmt {
+                let mut md = format!("# {}\n\n", card_title);
+                md.push_str(&format!(
+                    "- 类型：{}\n",
+                    if inferred_fmt == "video" {
+                        "视频"
+                    } else if inferred_fmt == "image" {
+                        "图片"
+                    } else {
+                        "文件"
+                    }
+                ));
+                if !taken_str.is_empty() {
+                    md.push_str(&format!("- 拍摄/记录时间：{}\n", taken_str));
+                }
+                if let Some((ref fpath, _)) = file_info {
+                    md.push_str(&format!("- 路径：{}\n", fpath));
+                }
+                if let Some(pref) = burst_primary_ref {
+                    md.push_str(&format!("- 所属代表卡：{}\n", pref));
+                }
+                if let Some(note) = diff_note {
+                    md.push_str(&format!("- 备选差异：{}\n", note));
+                }
+                if !final_entities.is_empty() {
+                    md.push_str(&format!("- 标签：{}\n", final_entities.join("、")));
+                }
+                md.push_str(&format!("\n## 内容总结\n{}\n", summary));
+                if !key_takeaways.is_empty() {
+                    md.push_str("\n## 关键要点\n");
+                    for pt in key_takeaways {
+                        md.push_str(&format!("- {}\n", pt));
+                    }
+                }
+                let tags_str = final_entities.join(" ");
+                let preview: String = summary.chars().take(200).collect();
+                let char_count = md.chars().count();
+                let fts_content = mesh_core::db_kb::build_kb_fts_content(card_title, &md, &tags_str);
+                let chunks = mesh_core::db_kb::prepare_kb_chunks_for_fts(card_title, &md);
+                let _ = MeshDatabase::upsert_kb_document_with_fts(
+                    tx,
+                    fh,
+                    card_title,
+                    &inferred_fmt,
+                    &md,
+                    &preview,
+                    char_count,
+                    char_count,
+                    &tags_str,
+                    &fts_content,
+                );
+                let _ = MeshDatabase::upsert_kb_chunks(tx, fh, card_title, &chunks);
+            }
+
+            if topic_name_opt.is_some() || topic_id_opt.is_some() {
+                let resolved_name = topic_name_opt
+                    .map(str::to_string)
+                    .unwrap_or_else(|| topic_id_opt.unwrap_or_default().to_string());
+                let resolved_id = topic_id_opt
+                    .map(str::to_string)
+                    .unwrap_or_else(|| make_stable_topic_id(&resolved_name));
+                let topic_summary = topic_summary_opt
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("围绕「{}」归档的相关文档集合", resolved_name));
+
+                MeshDatabase::add_document_to_topic(tx, &resolved_id, fh, 1.0)
+                    .map_err(|e| format!("关联文档到主题失败: {}", e))?;
+                let doc_count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM kb_topic_members WHERE topic_id = ?1",
+                        rusqlite::params![&resolved_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                MeshDatabase::upsert_topic(
+                    tx,
+                    &resolved_id,
+                    &resolved_name,
+                    topic_category,
+                    &topic_summary,
+                    "folder",
+                    doc_count as usize,
+                )
+                .map_err(|e| format!("更新主题失败: {}", e))?;
+                touched_topics.insert(resolved_id);
+            }
+
+            for entity in base_entities.iter().take(12) {
+                let edge_id = format!("entity:{}", entity);
+                let existing_json: Option<String> = tx
+                    .query_row(
+                        "SELECT member_hashes_json FROM kb_hyperedges WHERE edge_id = ?1",
+                        rusqlite::params![&edge_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let mut members: Vec<String> = existing_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                if !members.iter().any(|m| m == fh) {
+                    members.push(fh.to_string());
+                    let _ = MeshDatabase::upsert_hyperedge(tx, "entity", entity, &members, None);
+                    *hyperedges_updated += 1;
+                }
+            }
+            Ok(())
+        };
+
+        let archive_paired_companions =
+            |tx: &rusqlite::Transaction<'_>, primary_image_hash: &str, explicit_hashes: &[String]| -> usize {
+                let mut comp_hashes: std::collections::HashSet<String> =
+                    explicit_hashes.iter().cloned().collect();
+                if let Ok((fpath, mime)) = tx.query_row(
+                    "SELECT file_path, mime_type FROM files WHERE file_hash = ?1 LIMIT 1",
+                    rusqlite::params![primary_image_hash],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    if mime.starts_with("image/") {
+                        let (dir, stem, ext) = extract_dir_and_stem(&fpath);
+                        if !stem.is_empty() && is_standard_photo_ext(&ext) {
+                            if let Ok(mut stmt) = tx.prepare(
+                                "SELECT f.file_hash, f.file_path, f.mime_type, f.file_size FROM files f WHERE NOT EXISTS (SELECT 1 FROM kb_document_cards k WHERE k.file_hash = f.file_hash) AND f.file_hash != ?1 AND LOWER(f.file_name) LIKE ?2",
+                            ) {
+                                let stem_like = format!("{}.%", stem);
+                                if let Ok(rows) = stmt.query_map(rusqlite::params![primary_image_hash, stem_like], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, i64>(3)?,
+                                    ))
+                                }) {
+                                    for (ch, cp, cmime, csize) in rows.flatten() {
+                                        let (cdir, cstem, cext) = extract_dir_and_stem(&cp);
+                                        if cdir == dir && cstem == stem {
+                                            let is_live = cmime.starts_with("video/") && csize <= 20_971_520;
+                                            let is_raw = cmime.starts_with("image/") && is_raw_photo_ext(&cext);
+                                            if is_live || is_raw {
+                                                comp_hashes.insert(ch);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut count = 0usize;
+                for ch in comp_hashes {
+                    let cname: String = tx
+                        .query_row(
+                            "SELECT file_name FROM files WHERE file_hash = ?1 LIMIT 1",
+                            rusqlite::params![&ch],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "配对伴生文件".to_string());
+                    let skip_card = KbDocumentCardDto {
+                        file_hash: ch,
+                        title: cname,
+                        executive_summary: format!("实况伴生视频/RAW配对文件，已随主图 {} 归档", primary_image_hash),
+                        key_takeaways: Vec::new(),
+                        entities: Vec::new(),
+                        triage_intent: Some("paired_companion".to_string()),
+                        reading_level: "skipped".to_string(),
+                        model_used: Some(model_used.clone()),
+                        created_at: now_sec,
+                        updated_at: now_sec,
+                    };
+                    if MeshDatabase::upsert_document_card(tx, &skip_card).is_ok() {
+                        count += 1;
+                    }
+                }
+                count
+            };
 
         for item in items {
             let Some(file_hash) = item
@@ -3248,6 +4501,10 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
                 continue;
             };
 
+            if flat_alt_hashes.contains(file_hash) {
+                continue;
+            }
+
             let action = item
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -3255,13 +4512,20 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
                 .trim()
                 .to_lowercase();
 
-            // 若未传标题，尝试从 kb_document_contents 补齐原标题
+            // 若未传标题，尝试从 kb_document_contents 或 files 补齐原标题
             let db_title: String = tx
                 .query_row(
                     "SELECT title FROM kb_document_contents WHERE file_hash = ?1",
                     rusqlite::params![file_hash],
                     |r| r.get(0),
                 )
+                .or_else(|_| {
+                    tx.query_row(
+                        "SELECT file_name FROM files WHERE file_hash = ?1 LIMIT 1",
+                        rusqlite::params![file_hash],
+                        |r| r.get(0),
+                    )
+                })
                 .unwrap_or_else(|_| "未命名文档".to_string());
 
             let title = item
@@ -3326,201 +4590,343 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
                         .collect()
                 })
                 .unwrap_or_default();
+            let base_entities = mesh_core::strip_burst_system_tags(&entities);
 
             let triage_intent = item
                 .get("triage_intent")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
-
-            let card = KbDocumentCardDto {
-                file_hash: file_hash.to_string(),
-                title: title.clone(),
-                executive_summary: summary.clone(),
-                key_takeaways: key_takeaways.clone(),
-                entities: entities.clone(),
-                triage_intent: triage_intent.clone(),
-                reading_level: "deep".to_string(),
-                model_used: Some(model_used.clone()),
-                created_at: now_sec,
-                updated_at: now_sec,
-            };
-            MeshDatabase::upsert_document_card(&tx, &card)
-                .map_err(|e| format!("写入知识卡片失败: {}", e))?;
-            saved_cards += 1;
-
-            // 全媒体统一入库：若该 file_hash 尚不在 kb_document_contents（如图片/视频），自动将视觉描述合成 Markdown 写入全文与段落 FTS5 索引
-            let exists_in_kb: bool = tx
-                .query_row(
-                    "SELECT 1 FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
-                    rusqlite::params![file_hash],
-                    |_| Ok(true),
-                )
-                .unwrap_or(false);
-            if !exists_in_kb {
-                let file_info: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT file_path, mime_type FROM files WHERE file_hash = ?1 LIMIT 1",
-                        rusqlite::params![file_hash],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .ok();
-                let inferred_fmt = item
-                    .get("media_type")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| matches!(s.as_str(), "image" | "video" | "doc"))
-                    .unwrap_or_else(|| {
-                        if let Some((_, ref mime)) = file_info {
-                            if mime.starts_with("video/") {
-                                "video".to_string()
-                            } else if mime.starts_with("image/") {
-                                "image".to_string()
-                            } else {
-                                "media".to_string()
-                            }
-                        } else {
-                            "media".to_string()
-                        }
-                    });
-                let taken_str = item
-                    .get("taken_at_display")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .unwrap_or("");
-                let mut md = format!("# {}\n\n", title);
-                md.push_str(&format!(
-                    "- 类型：{}\n",
-                    if inferred_fmt == "video" { "视频" } else if inferred_fmt == "image" { "图片" } else { "文件" }
-                ));
-                if !taken_str.is_empty() {
-                    md.push_str(&format!("- 拍摄/记录时间：{}\n", taken_str));
-                }
-                if let Some((ref fpath, _)) = file_info {
-                    md.push_str(&format!("- 路径：{}\n", fpath));
-                }
-                if !entities.is_empty() {
-                    md.push_str(&format!("- 标签：{}\n", entities.join("、")));
-                }
-                md.push_str(&format!("\n## 内容总结\n{}\n", summary));
-                if !key_takeaways.is_empty() {
-                    md.push_str("\n## 关键要点\n");
-                    for pt in &key_takeaways {
-                        md.push_str(&format!("- {}\n", pt));
-                    }
-                }
-                let tags_str = entities.join(" ");
-                let preview: String = summary.chars().take(200).collect();
-                let char_count = md.chars().count();
-                let fts_content = mesh_core::db_kb::build_kb_fts_content(&title, &md, &tags_str);
-                let chunks = mesh_core::db_kb::prepare_kb_chunks_for_fts(&title, &md);
-                let _ = MeshDatabase::upsert_kb_document_with_fts(
-                    &tx,
-                    file_hash,
-                    &title,
-                    &inferred_fmt,
-                    &md,
-                    &preview,
-                    char_count,
-                    char_count,
-                    &tags_str,
-                    &fts_content,
-                );
-                let _ = MeshDatabase::upsert_kb_chunks(&tx, file_hash, &title, &chunks);
-            }
-
-            // 归属主题（若提供 topic_name 或 topic_id）
+            let media_type_hint = item
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let taken_str = item
+                .get("taken_at_display")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
             let topic_name_opt = item
                 .get("topic_name")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
             let topic_id_opt = item
                 .get("topic_id")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let topic_category = item
+                .get("topic_category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("综合资料");
+            let topic_summary_opt = item
+                .get("topic_summary")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
 
-            if topic_name_opt.is_some() || topic_id_opt.is_some() {
-                let resolved_name = topic_name_opt
-                    .clone()
-                    .unwrap_or_else(|| topic_id_opt.clone().unwrap_or_default());
-                let resolved_id = topic_id_opt.unwrap_or_else(|| make_stable_topic_id(&resolved_name));
-                let topic_category = item
-                    .get("topic_category")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "综合资料".to_string());
-                let topic_summary = item
-                    .get("topic_summary")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("围绕「{}」归档的相关文档集合", resolved_name));
+            // 收集本代表卡名下的全部备选帧（内联 burst_alternates + 平铺 burst_primary_hash）
+            let mut raw_alts: Vec<(String, Option<String>)> = Vec::new();
+            let mut seen_alt: std::collections::HashSet<String> = std::collections::HashSet::new();
+            seen_alt.insert(file_hash.to_string());
 
-                // 先插入主题成员，再精确统计最新 doc_count
-                MeshDatabase::add_document_to_topic(&tx, &resolved_id, file_hash, 1.0)
-                    .map_err(|e| format!("关联文档到主题失败: {}", e))?;
-                let doc_count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM kb_topic_members WHERE topic_id = ?1",
-                        rusqlite::params![&resolved_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
-                MeshDatabase::upsert_topic(
-                    &tx,
-                    &resolved_id,
-                    &resolved_name,
-                    &topic_category,
-                    &topic_summary,
-                    "folder",
-                    doc_count as usize,
-                )
-                .map_err(|e| format!("更新主题失败: {}", e))?;
-                touched_topics.insert(resolved_id);
-            }
-
-            // 按实体标签增量合并 SAG 超边
-            for entity in entities.iter().take(12) {
-                let edge_id = format!("entity:{}", entity);
-                let existing_json: Option<String> = tx
-                    .query_row(
-                        "SELECT member_hashes_json FROM kb_hyperedges WHERE edge_id = ?1",
-                        rusqlite::params![&edge_id],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let mut members: Vec<String> = existing_json
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-                if !members.iter().any(|m| m == file_hash) {
-                    members.push(file_hash.to_string());
-                    let _ = MeshDatabase::upsert_hyperedge(&tx, "entity", entity, &members, None);
-                    hyperedges_updated += 1;
-                }
-            }
-
-            // 显式关联文档超边
-            if let Some(rel_arr) = item.get("related_hashes").and_then(|v| v.as_array()) {
-                let mut rel_members: Vec<String> = vec![file_hash.to_string()];
-                for r in rel_arr {
-                    if let Some(rh) = r.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                        if !rel_members.iter().any(|m| m == rh) {
-                            rel_members.push(rh.to_string());
+            if let Some(alt_arr) = item.get("burst_alternates").and_then(|v| v.as_array()) {
+                for entry in alt_arr {
+                    let (ah_opt, note_opt) = if let Some(s) = entry.as_str() {
+                        (Some(s.trim().to_string()), None)
+                    } else if let Some(obj) = entry.as_object() {
+                        let ah = obj
+                            .get("file_hash")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let note = obj
+                            .get("diff_note")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        (ah, note)
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(ah) = ah_opt {
+                        if seen_alt.insert(ah.clone()) {
+                            raw_alts.push((ah, note_opt));
                         }
                     }
                 }
-                if rel_members.len() > 1 {
-                    let _ = MeshDatabase::upsert_hyperedge(
+            }
+            if let Some(flat_list) = flat_alts_by_primary.remove(file_hash) {
+                for (ah, note_opt) in flat_list {
+                    if seen_alt.insert(ah.clone()) {
+                        raw_alts.push((ah, note_opt));
+                    }
+                }
+            }
+
+            let explicit_companions: Vec<String> = item
+                .get("paired_companion_hashes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if raw_alts.is_empty() {
+                // 独立单张（L3）/ 文档：绝不带「精选 / 连拍代表 / 连拍备选」
+                let clean_title = mesh_core::strip_alternate_title_suffix(&title);
+                persist_card_and_index(
+                    &tx,
+                    file_hash,
+                    &clean_title,
+                    &summary,
+                    &key_takeaways,
+                    &base_entities,
+                    &base_entities,
+                    triage_intent,
+                    media_type_hint,
+                    taken_str,
+                    None,
+                    None,
+                    topic_id_opt,
+                    topic_name_opt,
+                    topic_category,
+                    topic_summary_opt,
+                    &mut touched_topics,
+                    &mut hyperedges_updated,
+                )?;
+                saved_cards += 1;
+                paired_companions_archived += archive_paired_companions(&tx, file_hash, &explicit_companions);
+
+                if let Some(rel_arr) = item.get("related_hashes").and_then(|v| v.as_array()) {
+                    let mut rel_members: Vec<String> = vec![file_hash.to_string()];
+                    for r in rel_arr {
+                        if let Some(rh) = r.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                            if !rel_members.iter().any(|m| m == rh) {
+                                rel_members.push(rh.to_string());
+                            }
+                        }
+                    }
+                    if rel_members.len() > 1 {
+                        let _ = MeshDatabase::upsert_hyperedge(
+                            &tx,
+                            "relation",
+                            &clean_title,
+                            &rel_members,
+                            None,
+                        );
+                        hyperedges_updated += 1;
+                    }
+                }
+            } else {
+                // 连拍内容组（L1）：1 张「精选 / 连拍代表」+ N 张「（备选N）」
+                let clean_primary_title = mesh_core::strip_alternate_title_suffix(&title);
+                let (primary_taken_at, _) = lookup_media_sort_meta(&tx, file_hash);
+
+                let mut alt_records: Vec<(String, Option<i64>, String, Option<String>)> = raw_alts
+                    .into_iter()
+                    .map(|(ah, note)| {
+                        let (taken_at, fname) = lookup_media_sort_meta(&tx, &ah);
+                        (ah, taken_at, fname, note)
+                    })
+                    .collect();
+                alt_records.sort_by(|a, b| {
+                    a.1.unwrap_or(i64::MAX)
+                        .cmp(&b.1.unwrap_or(i64::MAX))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+
+                let alt_inputs: Vec<mesh_core::MediaGroupMemberInput> = alt_records
+                    .iter()
+                    .map(|(ah, taken_at, _, note)| mesh_core::MediaGroupMemberInput {
+                        file_hash: ah.clone(),
+                        taken_at: *taken_at,
+                        hamming_dist: None,
+                        diff_note: note.clone(),
+                    })
+                    .collect();
+
+                MeshDatabase::upsert_media_group(
+                    &tx,
+                    None,
+                    "burst",
+                    file_hash,
+                    primary_taken_at,
+                    &alt_inputs,
+                    "ai_confirmed",
+                )
+                .map_err(|e| format!("写入连拍内容组失败: {}", e))?;
+
+                let primary_entities = mesh_core::derive_burst_entities(&base_entities, Some("primary"));
+                persist_card_and_index(
+                    &tx,
+                    file_hash,
+                    &clean_primary_title,
+                    &summary,
+                    &key_takeaways,
+                    &primary_entities,
+                    &base_entities,
+                    triage_intent,
+                    media_type_hint.or(Some("image")),
+                    taken_str,
+                    None,
+                    None,
+                    topic_id_opt,
+                    topic_name_opt,
+                    topic_category,
+                    topic_summary_opt,
+                    &mut touched_topics,
+                    &mut hyperedges_updated,
+                )?;
+                saved_cards += 1;
+                paired_companions_archived += archive_paired_companions(&tx, file_hash, &explicit_companions);
+
+                let alt_entities = mesh_core::derive_burst_entities(&base_entities, Some("alternate"));
+                let mut rel_members: Vec<String> = vec![file_hash.to_string()];
+
+                for (idx, (ah, _, _, diff_note)) in alt_records.iter().enumerate() {
+                    let alt_title = format!("{}（备选{}）", clean_primary_title, idx + 1);
+                    persist_card_and_index(
                         &tx,
-                        "relation",
-                        &title,
-                        &rel_members,
+                        ah,
+                        &alt_title,
+                        &summary,
+                        &key_takeaways,
+                        &alt_entities,
+                        &base_entities,
+                        triage_intent,
+                        media_type_hint.or(Some("image")),
+                        taken_str,
+                        Some(file_hash),
+                        diff_note.as_deref(),
+                        topic_id_opt,
+                        topic_name_opt,
+                        topic_category,
+                        topic_summary_opt,
+                        &mut touched_topics,
+                        &mut hyperedges_updated,
+                    )?;
+                    saved_cards += 1;
+                    burst_alternates_expanded += 1;
+                    paired_companions_archived += archive_paired_companions(&tx, ah, &[]);
+                    rel_members.push(ah.clone());
+                }
+
+                let _ = MeshDatabase::upsert_hyperedge(
+                    &tx,
+                    "relation",
+                    &clean_primary_title,
+                    &rel_members,
+                    None,
+                );
+                hyperedges_updated += 1;
+                burst_groups_committed += 1;
+            }
+        }
+
+        // 若有跨批次追加到既有代表卡的备选帧，自动合并进已有连拍组并复用代表卡描述
+        for (ph, extra_alts) in flat_alts_by_primary {
+            let Ok(Some(primary_card)) = MeshDatabase::get_document_card(&tx, &ph) else {
+                continue;
+            };
+            let clean_primary_title = mesh_core::strip_alternate_title_suffix(&primary_card.title);
+            let base_entities = mesh_core::strip_burst_system_tags(&primary_card.entities);
+            let (primary_taken_at, _) = lookup_media_sort_meta(&tx, &ph);
+
+            let mut merged_alts: Vec<mesh_core::MediaGroupMemberInput> = Vec::new();
+            let mut seen_h: std::collections::HashSet<String> = std::collections::HashSet::new();
+            seen_h.insert(ph.clone());
+            if let Ok(Some(existing_grp)) = MeshDatabase::get_media_group_by_hash(&tx, &ph) {
+                for m in existing_grp.members {
+                    if m.file_hash != ph && seen_h.insert(m.file_hash.clone()) {
+                        merged_alts.push(mesh_core::MediaGroupMemberInput {
+                            file_hash: m.file_hash,
+                            taken_at: m.taken_at,
+                            hamming_dist: m.hamming_dist,
+                            diff_note: m.diff_note,
+                        });
+                    }
+                }
+            }
+            for (ah, note) in extra_alts {
+                if seen_h.insert(ah.clone()) {
+                    let (taken_at, _) = lookup_media_sort_meta(&tx, &ah);
+                    merged_alts.push(mesh_core::MediaGroupMemberInput {
+                        file_hash: ah,
+                        taken_at,
+                        hamming_dist: None,
+                        diff_note: note,
+                    });
+                }
+            }
+
+            if !merged_alts.is_empty() {
+                if let Ok(grp) = MeshDatabase::upsert_media_group(
+                    &tx,
+                    None,
+                    "burst",
+                    &ph,
+                    primary_taken_at,
+                    &merged_alts,
+                    "ai_confirmed",
+                ) {
+                    let primary_entities = mesh_core::derive_burst_entities(&base_entities, Some("primary"));
+                    let _ = persist_card_and_index(
+                        &tx,
+                        &ph,
+                        &clean_primary_title,
+                        &primary_card.executive_summary,
+                        &primary_card.key_takeaways,
+                        &primary_entities,
+                        &base_entities,
+                        primary_card.triage_intent.as_deref(),
+                        Some("image"),
+                        "",
                         None,
+                        None,
+                        None,
+                        None,
+                        "综合资料",
+                        None,
+                        &mut touched_topics,
+                        &mut hyperedges_updated,
                     );
-                    hyperedges_updated += 1;
+                    let alt_entities = mesh_core::derive_burst_entities(&base_entities, Some("alternate"));
+                    for m in grp.members.iter().filter(|m| m.role == "alternate") {
+                        let alt_title = format!("{}（备选{}）", clean_primary_title, m.alt_index);
+                        let _ = persist_card_and_index(
+                            &tx,
+                            &m.file_hash,
+                            &alt_title,
+                            &primary_card.executive_summary,
+                            &primary_card.key_takeaways,
+                            &alt_entities,
+                            &base_entities,
+                            primary_card.triage_intent.as_deref(),
+                            Some("image"),
+                            "",
+                            Some(&ph),
+                            m.diff_note.as_deref(),
+                            None,
+                            None,
+                            "综合资料",
+                            None,
+                            &mut touched_topics,
+                            &mut hyperedges_updated,
+                        );
+                        saved_cards += 1;
+                        burst_alternates_expanded += 1;
+                    }
+                    burst_groups_committed += 1;
                 }
             }
         }
@@ -3580,10 +4986,47 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
         "committed": true,
         "saved_cards": saved_cards,
         "skipped_count": skipped_count,
+        "burst_groups_committed": burst_groups_committed,
+        "burst_alternates_expanded": burst_alternates_expanded,
+        "paired_companions_archived": paired_companions_archived,
         "topics_updated": touched_topics.len(),
         "hyperedges_updated": hyperedges_updated,
         "remaining_count": remaining_count,
         "updated_at": now_sec,
+    }))
+}
+
+/// 切换连拍内容组的唯一最佳代表帧（「精选」/「连拍代表」），并原子同步卡片与索引
+fn tool_set_burst_primary(state: Arc<DaemonState>, args: &Value) -> Result<Value, String> {
+    let new_primary_hash = args
+        .get("new_primary_hash")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必需参数 new_primary_hash".to_string())?;
+    let group_id_or_hash = args
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(new_primary_hash);
+
+    let updated_group = {
+        let mut conn = mesh_core::lock_conn_safe(&state.content_conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {}", e))?;
+        let grp = MeshDatabase::set_media_group_primary(&tx, group_id_or_hash, new_primary_hash)
+            .map_err(|e| format!("切换连拍代表帧失败: {}", e))?;
+        tx.commit().map_err(|e| format!("提交切换事务失败: {}", e))?;
+        grp
+    };
+
+    crate::routes::kb::notify_kb_updated(state, "mcp_burst_primary");
+
+    Ok(json!({
+        "updated": true,
+        "group": updated_group,
     }))
 }
 
@@ -4014,6 +5457,9 @@ pub async fn run_mcp_stdio_bridge(port: u16) -> anyhow::Result<()> {
         let is_notification = req_val.get("id").is_none();
 
         let resp_val = match client.post(&endpoint).json(&req_val).send().await {
+            Ok(r) if is_notification || r.status() == reqwest::StatusCode::ACCEPTED => {
+                continue;
+            }
             Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|e| {
                 json!({
                     "jsonrpc": "2.0",
@@ -4127,3 +5573,219 @@ author: "LanMesh"
 3. **按需看图并按手册执行**：若手册要求先看画面，作用于当前已打开窗口时直接调用 `lanmesh_prepare_media_visual(session_id)` 看轻量图（**严禁再用 `search_kb` 或全盘 `glob` 反查原图**），作用于离线文件时调用 `lanmesh_prepare_media_visual(file_hash)`；随后严格按 `AGENT_MANUAL.md` 调用 `lanmesh_invoke_plugin`（默认另存副本或实时同步到活跃窗口，绝不覆盖原文件）。
 4. **插件快捷键配置**：当用户要求开启、禁用或修改快捷键时，核对 `plugin_id` 与 `hotkey_id` 并经用户确认后调用 `lanmesh_update_plugin_hotkey`。
 "#;
+
+#[cfg(test)]
+mod tests {
+    use crate::routes::create_api_router;
+    use crate::state::DaemonState;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use futures_util::StreamExt;
+    use mesh_core::{
+        MeshClipboard, MeshConfig, MeshDatabase, PeerRegistry, ThumbnailGenerator,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    fn build_test_router() -> axum::Router {
+        let temp_dir = std::env::temp_dir().join(format!("mesh_mcp_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let conn = Arc::new(Mutex::new(MeshDatabase::open_in_memory().unwrap()));
+        let config = MeshConfig::default();
+        let peers = PeerRegistry::new();
+        let (clip, _) = MeshClipboard::new();
+        let clipboard = Arc::new(clip);
+        let thumbnails = Arc::new(ThumbnailGenerator::new(&temp_dir));
+        let (state, _) = DaemonState::new(config, conn, peers, clipboard, thumbnails);
+        create_api_router(Arc::new(state))
+    }
+
+    #[tokio::test]
+    async fn test_mcp_initialize_negotiates_version_and_session() {
+        let app = build_test_router();
+
+        for (requested, expected) in [("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05")] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": { "protocolVersion": requested }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sid = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(!sid.is_empty(), "Mcp-Session-Id header must be present");
+
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let val: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(val["result"]["protocolVersion"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_notification_returns_202_empty() {
+        let app = build_test_router();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_batch_and_standard_list_methods() {
+        let app = build_test_router();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!([
+                    { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+                    { "jsonrpc": "2.0", "id": 2, "method": "resources/list" },
+                    { "jsonrpc": "2.0", "id": 3, "method": "prompts/list" }
+                ])
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        let arr = val.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["id"], 1);
+        assert!(arr[1]["result"]["resources"].is_array());
+        assert!(arr[2]["result"]["prompts"].is_array());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_post_sse_content_negotiation() {
+        let app = build_test_router();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "ping"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"));
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("event: message"));
+        assert!(text.contains("\"id\":42"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_get_sse_and_delete_session() {
+        let app = build_test_router();
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let ct = get_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"));
+
+        let del_req = Request::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("mcp-session-id", "non-existent-session")
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_legacy_sse_and_messages_flow() {
+        let app = build_test_router();
+        let sse_req = Request::builder()
+            .method("GET")
+            .uri("/mcp/sse")
+            .body(Body::empty())
+            .unwrap();
+        let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+
+        let mut body_stream = sse_resp.into_body().into_data_stream();
+        let first_chunk = body_stream.next().await.unwrap().unwrap();
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("event: endpoint"));
+
+        let marker = "/mcp/messages?sessionId=";
+        let idx = first_text.find(marker).expect("endpoint URI missing");
+        let rest = &first_text[idx + marker.len()..];
+        let session_id = rest.lines().next().unwrap().trim();
+
+        let msg_req = Request::builder()
+            .method("POST")
+            .uri(format!("/mcp/messages?sessionId={}", session_id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "ping"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let msg_resp = app.oneshot(msg_req).await.unwrap();
+        assert_eq!(msg_resp.status(), StatusCode::ACCEPTED);
+
+        let second_chunk = body_stream.next().await.unwrap().unwrap();
+        let second_text = String::from_utf8_lossy(&second_chunk);
+        assert!(second_text.contains("event: message"));
+        assert!(second_text.contains("\"id\":99"));
+    }
+}
