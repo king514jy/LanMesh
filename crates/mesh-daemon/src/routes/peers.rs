@@ -5,6 +5,29 @@ use mesh_protocol::rest::ApiResponse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const PEER_ONLINE_WINDOW_MS: i64 = 120_000;
+
+fn stable_peer_identity(peer: &NodeInfo) -> String {
+    if !peer.mac_address.is_empty() && peer.mac_address != "00:00:00:00:00:00" {
+        format!("{}:{}", peer.mac_address.to_ascii_lowercase(), peer.port)
+    } else {
+        peer.node_id.clone()
+    }
+}
+
+fn sort_peers_stably(peers: &mut [NodeInfo], now_ms: i64) {
+    peers.sort_by(|a, b| {
+        let a_online = now_ms.saturating_sub(a.last_seen_unix_ms) < PEER_ONLINE_WINDOW_MS;
+        let b_online = now_ms.saturating_sub(b.last_seen_unix_ms) < PEER_ONLINE_WINDOW_MS;
+
+        b_online
+            .cmp(&a_online)
+            .then_with(|| a.name.trim().to_lowercase().cmp(&b.name.trim().to_lowercase()))
+            .then_with(|| stable_peer_identity(a).cmp(&stable_peer_identity(b)))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+}
+
 pub fn collect_unique_peers(state: &DaemonState) -> Vec<NodeInfo> {
     let (local_id, local_port, local_mac, local_ip, local_candidates) = {
         let cfg = state.config.lock().unwrap();
@@ -35,7 +58,9 @@ pub fn collect_unique_peers(state: &DaemonState) -> Vec<NodeInfo> {
         }
     }
 
-    unique_peers.into_values().collect()
+    let mut result: Vec<NodeInfo> = unique_peers.into_values().collect();
+    sort_peers_stably(&mut result, chrono::Utc::now().timestamp_millis());
+    result
 }
 
 pub async fn list_peers(
@@ -599,4 +624,73 @@ pub async fn remove_peer_handler(
         node_id: peer_id.clone(),
     });
     (axum::http::StatusCode::OK, Json(ApiResponse::ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::capability::NodeCapabilities;
+
+    fn make_peer(node_id: &str, name: &str, mac: &str, port: u16, last_seen_unix_ms: i64) -> NodeInfo {
+        NodeInfo {
+            node_id: node_id.to_string(),
+            name: name.to_string(),
+            ip: "192.168.1.10".to_string(),
+            candidate_ips: vec!["192.168.1.10".to_string()],
+            port,
+            mac_address: mac.to_string(),
+            version: "1.0.0".to_string(),
+            os: "windows".to_string(),
+            capabilities: NodeCapabilities::default(),
+            last_seen_unix_ms,
+        }
+    }
+
+    #[test]
+    fn test_online_peers_keep_stable_order_when_heartbeats_swap() {
+        let now_ms = 1_000_000;
+        let mut round_one = vec![
+            make_peer("node-b", "Beta-PC", "AA:BB:CC:DD:EE:02", 16850, now_ms - 5_000),
+            make_peer("node-a", "Alpha-Mac", "AA:BB:CC:DD:EE:01", 16850, now_ms - 10_000),
+        ];
+        sort_peers_stably(&mut round_one, now_ms);
+
+        let mut round_two = vec![
+            make_peer("node-a", "Alpha-Mac", "AA:BB:CC:DD:EE:01", 16850, now_ms - 1_000),
+            make_peer("node-b", "Beta-PC", "AA:BB:CC:DD:EE:02", 16850, now_ms - 25_000),
+        ];
+        sort_peers_stably(&mut round_two, now_ms);
+
+        let ids_one: Vec<&str> = round_one.iter().map(|p| p.node_id.as_str()).collect();
+        let ids_two: Vec<&str> = round_two.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ids_one, vec!["node-a", "node-b"]);
+        assert_eq!(ids_two, vec!["node-a", "node-b"]);
+    }
+
+    #[test]
+    fn test_online_peers_sort_before_offline_peers() {
+        let now_ms = 1_000_000;
+        let mut peers = vec![
+            make_peer("offline-a", "AAA-Offline", "AA:BB:CC:DD:EE:01", 16850, now_ms - 180_000),
+            make_peer("online-z", "ZZZ-Online", "AA:BB:CC:DD:EE:02", 16850, now_ms - 15_000),
+        ];
+        sort_peers_stably(&mut peers, now_ms);
+
+        let ids: Vec<&str> = peers.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["online-z", "offline-a"]);
+    }
+
+    #[test]
+    fn test_identical_names_tie_break_deterministically() {
+        let now_ms = 1_000_000;
+        let mut peers = vec![
+            make_peer("node-2", "Workstation", "AA:BB:CC:DD:EE:FF", 16850, now_ms - 1_000),
+            make_peer("node-1", "Workstation", "aa:bb:cc:dd:ee:01", 16850, now_ms - 2_000),
+            make_peer("node-3", "Workstation", "", 16850, now_ms - 3_000),
+        ];
+        sort_peers_stably(&mut peers, now_ms);
+
+        let ids: Vec<&str> = peers.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["node-1", "node-2", "node-3"]);
+    }
 }

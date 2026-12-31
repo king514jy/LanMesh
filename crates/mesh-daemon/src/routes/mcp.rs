@@ -4334,7 +4334,31 @@ fn tool_submit_organize_result(state: Arc<DaemonState>, args: &Value) -> Result<
                     md.push_str(&format!("- 路径：{}\n", fpath));
                 }
                 if let Some(pref) = burst_primary_ref {
-                    md.push_str(&format!("- 所属代表卡：{}\n", pref));
+                    let primary_display: String = tx
+                        .query_row(
+                            "SELECT title FROM kb_document_cards WHERE file_hash = ?1 LIMIT 1",
+                            rusqlite::params![pref],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                        .or_else(|| {
+                            tx.query_row(
+                                "SELECT title FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
+                                rusqlite::params![pref],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                        .or_else(|| {
+                            tx.query_row(
+                                "SELECT file_name FROM files WHERE file_hash = ?1 LIMIT 1",
+                                rusqlite::params![pref],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_else(|| pref.to_string());
+                    md.push_str(&format!("- 所属代表卡：{}\n", primary_display));
                 }
                 if let Some(note) = diff_note {
                     md.push_str(&format!("- 备选差异：{}\n", note));

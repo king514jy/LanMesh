@@ -15,6 +15,7 @@ import type {
   SystemHardwareInfo,
   AiModelDeployResponse,
   KbOverviewDto,
+  KbCardsPageResponse,
   StorageMigrateResultModel,
   InspectedPathItem,
   InspectPathsResponse,
@@ -1654,15 +1655,58 @@ export class ApiService {
     return null;
   }
 
-  public static async fetchKbCards(limit = 50, offset = 0, customBaseUrl?: string): Promise<any[]> {
+  public static async fetchKbCards(
+    options: {
+      limit?: number;
+      offset?: number;
+      topicId?: string | null;
+      topicIds?: string[];
+      mediaType?: string;
+      includeSkipped?: boolean;
+    } = {},
+    customBaseUrl?: string
+  ): Promise<KbCardsPageResponse> {
+    const limit = options.limit ?? 60;
+    const offset = options.offset ?? 0;
     try {
       const endpoint = customBaseUrl || this.baseUrl;
-      const res = await axios.get(`${endpoint}/api/v1/kb/cards`, { params: { limit, offset }, timeout: 6000 });
-      if (res.data?.success && res.data?.data) return res.data.data;
+      const params: Record<string, any> = { limit, offset };
+      if (options.topicId) params.topic_id = options.topicId;
+      if (options.topicIds && options.topicIds.length > 0) {
+        params.topic_ids = options.topicIds.join(",");
+      }
+      if (options.mediaType && options.mediaType !== "all") {
+        params.media_type = options.mediaType;
+      }
+      if (options.includeSkipped) {
+        params.include_skipped = true;
+      }
+      const res = await axios.get(`${endpoint}/api/v1/kb/cards`, { params, timeout: 8000 });
+      if (res.data?.success && res.data?.data) {
+        const d = res.data.data;
+        if (Array.isArray(d)) {
+          return {
+            items: d,
+            total: d.length,
+            all_total: d.length,
+            limit,
+            offset,
+            has_more: false,
+          };
+        }
+        return {
+          items: Array.isArray(d.items) ? d.items : [],
+          total: typeof d.total === "number" ? d.total : 0,
+          all_total: typeof d.all_total === "number" ? d.all_total : 0,
+          limit: typeof d.limit === "number" ? d.limit : limit,
+          offset: typeof d.offset === "number" ? d.offset : offset,
+          has_more: Boolean(d.has_more),
+        };
+      }
     } catch (e) {
       console.warn("[ApiService] fetchKbCards error:", e);
     }
-    return [];
+    return { items: [], total: 0, all_total: 0, limit, offset, has_more: false };
   }
 
   public static async fetchKbCardByHash(fileHash: string, customBaseUrl?: string): Promise<any | null> {

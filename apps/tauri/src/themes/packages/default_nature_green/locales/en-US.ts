@@ -1284,6 +1284,11 @@ export default {
     mediaTypeVideo: "Video",
     mediaTypeDoc: "Doc",
     indexedDonePreview: "Indexed into knowledge base",
+    loadingMoreCards: "Loading more cards...",
+    loadMoreCardsBtn: "Load more ({loaded} / {total})",
+    allCardsLoaded: "All {total} items loaded",
+    burstPrimaryLabel: "Representative Card",
+    jumpToPrimaryTip: "Click to view representative card",
   },
   kbModal: {
     title: "AI Local Knowledge Hall",

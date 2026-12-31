@@ -1974,6 +1974,228 @@ impl MeshDatabase {
         Ok(list)
     }
 
+    /// 按主题（含最多 3 级子主题）、媒体类型与跳过状态分页查询知识卡片
+    /// 返回：(卡片及 format/file_path, 筛选后总数, 全库非 skipped 卡片总数)
+    pub fn list_document_cards_filtered(
+        conn: &Connection,
+        limit: usize,
+        offset: usize,
+        topic_ids: &[String],
+        media_type: &str,
+        include_skipped: bool,
+    ) -> Result<(Vec<(KbDocumentCardDto, String, Option<String>)>, usize, usize)> {
+        let all_non_skipped_total: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kb_document_cards WHERE reading_level != 'skipped'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let clean_topics: Vec<String> = topic_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut cte_prefix = String::new();
+        let mut cte_params: Vec<rusqlite::types::Value> = Vec::new();
+        let mut conditions: Vec<String> = Vec::new();
+
+        if !clean_topics.is_empty() {
+            let placeholders = vec!["?"; clean_topics.len()].join(", ");
+            cte_prefix = format!(
+                r#"
+                WITH RECURSIVE sub_topics(tid, depth) AS (
+                    SELECT topic_id, 1 FROM kb_topics WHERE topic_id IN ({})
+                    UNION ALL
+                    SELECT t.topic_id, st.depth + 1
+                    FROM kb_topics t
+                    JOIN sub_topics st ON t.parent_topic_id = st.tid
+                    WHERE st.depth < 3
+                )
+                "#,
+                placeholders
+            );
+            for tid in &clean_topics {
+                cte_params.push(rusqlite::types::Value::Text(tid.clone()));
+            }
+            conditions.push(
+                "EXISTS (SELECT 1 FROM kb_topic_members tm JOIN sub_topics st ON tm.topic_id = st.tid WHERE tm.file_hash = c.file_hash)".to_string(),
+            );
+        }
+
+        if !include_skipped {
+            conditions.push("c.reading_level != 'skipped'".to_string());
+        }
+
+        let normalized_media = media_type.trim().to_lowercase();
+        match normalized_media.as_str() {
+            "image" => {
+                conditions.push(
+                    "LOWER(COALESCE(d.format, 'doc')) IN ('image', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'gif', 'bmp')".to_string(),
+                );
+            }
+            "video" => {
+                conditions.push(
+                    "LOWER(COALESCE(d.format, 'doc')) IN ('video', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v')".to_string(),
+                );
+            }
+            "doc" => {
+                conditions.push(
+                    "LOWER(COALESCE(d.format, 'doc')) NOT IN ('image', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'gif', 'bmp', 'video', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v')".to_string(),
+                );
+            }
+            _ => {}
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let count_sql = format!(
+            "{} SELECT COUNT(*) FROM kb_document_cards c LEFT JOIN kb_document_contents d ON d.file_hash = c.file_hash {}",
+            cte_prefix, where_clause
+        );
+        let filtered_total: usize = conn
+            .query_row(&count_sql, rusqlite::params_from_iter(cte_params.iter()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let list_sql = format!(
+            r#"
+            {}
+            SELECT c.file_hash, c.title, c.executive_summary, c.key_takeaways_json,
+                   c.entities_json, c.triage_intent, c.reading_level, c.model_used,
+                   c.created_at, c.updated_at, COALESCE(d.format, 'doc') AS doc_format
+            FROM kb_document_cards c
+            LEFT JOIN kb_document_contents d ON d.file_hash = c.file_hash
+            {}
+            ORDER BY c.updated_at DESC, c.file_hash ASC
+            LIMIT ? OFFSET ?
+            "#,
+            cte_prefix, where_clause
+        );
+
+        let mut list_params = cte_params;
+        list_params.push(rusqlite::types::Value::Integer(limit as i64));
+        list_params.push(rusqlite::types::Value::Integer(offset as i64));
+
+        let mut stmt = conn.prepare(&list_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(list_params.iter()), |row| {
+            let takeaways_str: String = row.get(3)?;
+            let entities_str: String = row.get(4)?;
+            let takeaways: Vec<String> = serde_json::from_str(&takeaways_str).unwrap_or_default();
+            let entities: Vec<String> = serde_json::from_str(&entities_str).unwrap_or_default();
+            let format: String = row.get(10)?;
+
+            Ok((
+                KbDocumentCardDto {
+                    file_hash: row.get(0)?,
+                    title: row.get(1)?,
+                    executive_summary: row.get(2)?,
+                    key_takeaways: takeaways,
+                    entities,
+                    triage_intent: row.get(5)?,
+                    reading_level: row.get(6)?,
+                    model_used: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                },
+                format,
+            ))
+        })?;
+
+        let mut result = Vec::new();
+        for r in rows {
+            let (card, format) = r?;
+            let file_path: Option<String> = conn
+                .query_row(
+                    "SELECT file_path FROM files WHERE file_hash = ?1 LIMIT 1",
+                    params![&card.file_hash],
+                    |row| row.get(0),
+                )
+                .ok();
+            result.push((card, format, file_path));
+        }
+
+        Ok((result, filtered_total, all_non_skipped_total))
+    }
+
+    /// 解析连拍/近似素材备选卡所属代表卡的 file_hash 与展示名称
+    pub fn resolve_burst_primary_info(
+        conn: &Connection,
+        file_hash: &str,
+        markdown_content: &str,
+    ) -> (Option<String>, Option<String>) {
+        let mut primary_hash: Option<String> = conn
+            .query_row(
+                r#"
+                SELECT mg.primary_hash
+                FROM media_group_members mgm
+                JOIN media_groups mg ON mg.group_id = mgm.group_id
+                WHERE mgm.file_hash = ?1 AND mgm.role = 'alternate'
+                LIMIT 1
+                "#,
+                params![file_hash],
+                |r| r.get(0),
+            )
+            .ok();
+
+        if primary_hash.is_none() {
+            for line in markdown_content.lines() {
+                let trimmed = line.trim();
+                let raw = trimmed
+                    .strip_prefix("- 所属代表卡：")
+                    .or_else(|| trimmed.strip_prefix("- 所属代表卡:"));
+                if let Some(val) = raw {
+                    let candidate = val.trim();
+                    if (32..=64).contains(&candidate.len())
+                        && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        primary_hash = Some(candidate.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(ph) = primary_hash.filter(|h| !h.is_empty() && h != file_hash) else {
+            return (None, None);
+        };
+
+        let title: Option<String> = conn
+            .query_row(
+                "SELECT title FROM kb_document_cards WHERE file_hash = ?1 LIMIT 1",
+                params![&ph],
+                |r| r.get(0),
+            )
+            .ok()
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT title FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
+                    params![&ph],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT file_name FROM files WHERE file_hash = ?1 LIMIT 1",
+                    params![&ph],
+                    |r| r.get(0),
+                )
+                .ok()
+            });
+
+        (Some(ph), title)
+    }
+
     /// 查询尚未生成知识卡片的文档（用于大模型批量初判与分块精读流水线）
     pub fn list_uncarded_document_summaries(
         conn: &Connection,
@@ -2469,7 +2691,7 @@ impl MeshDatabase {
                     md.push_str(&format!("- 路径：{}\n", fpath));
                 }
                 if role == "alternate" {
-                    md.push_str(&format!("- 所属代表卡：{}\n", new_primary_hash));
+                    md.push_str(&format!("- 所属代表卡：{}\n", base_title));
                     if let Some(note) = diff_note {
                         md.push_str(&format!("- 备选差异：{}\n", note));
                     }

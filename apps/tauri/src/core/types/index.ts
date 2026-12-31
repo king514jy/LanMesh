@@ -731,6 +731,8 @@ export interface KbDocumentDto {
   char_count: number;
   extracted_at: number;
   file_path?: string | null;
+  burst_primary_hash?: string | null;
+  burst_primary_title?: string | null;
 }
 
 export interface KbSearchResultItem {
@@ -767,6 +769,15 @@ export interface KbDocumentCard {
   file_path?: string | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface KbCardsPageResponse {
+  items: KbDocumentCard[];
+  total: number;
+  all_total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface AgenticKbStatus {

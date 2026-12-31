@@ -32,6 +32,8 @@ pub struct KbDocEnriched {
     #[serde(flatten)]
     pub doc: KbDocumentDto,
     pub file_path: Option<String>,
+    pub burst_primary_hash: Option<String>,
+    pub burst_primary_title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,6 +42,16 @@ pub struct KbCardEnriched {
     pub card: mesh_core::KbDocumentCardDto,
     pub format: String,
     pub file_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KbCardsPageResponse {
+    pub items: Vec<KbCardEnriched>,
+    pub total: usize,
+    pub all_total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
 }
 
 fn matches_media_filter(format: &str, media_type: &str) -> bool {
@@ -129,7 +141,41 @@ pub async fn get_kb_document_handler(
                 |r| r.get(0),
             )
             .ok();
-        Ok::<_, anyhow::Error>(doc.map(|d| KbDocEnriched { doc: d, file_path }))
+        let enriched = doc.map(|mut d| {
+            let (burst_primary_hash, burst_primary_title) =
+                MeshDatabase::resolve_burst_primary_info(&conn, &file_hash, &d.markdown_content);
+            if let Some(ref title) = burst_primary_title {
+                let target_hash = burst_primary_hash.as_deref().unwrap_or("");
+                let rewritten = d
+                    .markdown_content
+                    .lines()
+                    .map(|line| {
+                        let trimmed = line.trim();
+                        if let Some(raw_val) = trimmed
+                            .strip_prefix("- 所属代表卡：")
+                            .or_else(|| trimmed.strip_prefix("- 所属代表卡:"))
+                        {
+                            let val = raw_val.trim();
+                            let looks_like_hash = (32..=64).contains(&val.len())
+                                && val.bytes().all(|b| b.is_ascii_hexdigit());
+                            if looks_like_hash || (!target_hash.is_empty() && val == target_hash) {
+                                return format!("- 所属代表卡：{}", title);
+                            }
+                        }
+                        line.to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                d.markdown_content = rewritten;
+            }
+            KbDocEnriched {
+                doc: d,
+                file_path,
+                burst_primary_hash,
+                burst_primary_title,
+            }
+        });
+        Ok::<_, anyhow::Error>(enriched)
     })
     .await;
 
@@ -679,46 +725,76 @@ pub async fn refine_kb_overview_handler(
     }
 }
 
-/// GET /api/v1/kb/cards?limit=50&offset=0
+/// GET /api/v1/kb/cards?limit=60&offset=0&topic_id=...&topic_ids=...&media_type=all&include_skipped=false
 pub async fn list_kb_cards_handler(
     State(state): State<Arc<DaemonState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> Json<ApiResponse<Vec<KbCardEnriched>>> {
-    let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+) -> Json<ApiResponse<KbCardsPageResponse>> {
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(1, 200);
     let offset = params.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let media_type = params
+        .get("media_type")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    let include_skipped = params
+        .get("include_skipped")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    let mut topic_ids: Vec<String> = Vec::new();
+    if let Some(raw_ids) = params.get("topic_ids") {
+        for part in raw_ids.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !topic_ids.iter().any(|x| x == trimmed) {
+                topic_ids.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(single_id) = params.get("topic_id") {
+        let trimmed = single_id.trim();
+        if !trimmed.is_empty() && !topic_ids.iter().any(|x| x == trimmed) {
+            topic_ids.push(trimmed.to_string());
+        }
+    }
 
     let conn_ref = state.content_read_conn.clone();
     let res = tokio::task::spawn_blocking(move || {
         let conn = conn_ref.lock().unwrap();
-        let cards = MeshDatabase::list_document_cards(&conn, limit, offset)?;
-        let mut enriched = Vec::with_capacity(cards.len());
-        for card in cards {
-            let format: String = conn
-                .query_row(
-                    "SELECT format FROM kb_document_contents WHERE file_hash = ?1 LIMIT 1",
-                    rusqlite::params![&card.file_hash],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| "doc".to_string());
-            let file_path: Option<String> = conn
-                .query_row(
-                    "SELECT file_path FROM files WHERE file_hash = ?1 LIMIT 1",
-                    rusqlite::params![&card.file_hash],
-                    |r| r.get(0),
-                )
-                .ok();
-            enriched.push(KbCardEnriched {
+        let (rows, total, all_total) = MeshDatabase::list_document_cards_filtered(
+            &conn,
+            limit,
+            offset,
+            &topic_ids,
+            &media_type,
+            include_skipped,
+        )?;
+        let items: Vec<KbCardEnriched> = rows
+            .into_iter()
+            .map(|(card, format, file_path)| KbCardEnriched {
                 card,
                 format,
                 file_path,
-            });
-        }
-        Ok::<_, anyhow::Error>(enriched)
+            })
+            .collect();
+        let has_more = offset + items.len() < total;
+        Ok::<_, anyhow::Error>(KbCardsPageResponse {
+            items,
+            total,
+            all_total,
+            limit,
+            offset,
+            has_more,
+        })
     })
     .await;
 
     match res {
-        Ok(Ok(cards)) => Json(ApiResponse::ok(cards)),
+        Ok(Ok(page)) => Json(ApiResponse::ok(page)),
         Ok(Err(e)) => Json(ApiResponse::err(500, format!("Failed to list KB cards: {}", e))),
         Err(e) => Json(ApiResponse::err(500, format!("Task join error: {}", e))),
     }

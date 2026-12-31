@@ -1284,6 +1284,11 @@ export default {
     mediaTypeVideo: "视频",
     mediaTypeDoc: "文档",
     indexedDonePreview: "已索引完成入库",
+    loadingMoreCards: "正在加载更多卡片...",
+    loadMoreCardsBtn: "加载更多（已显示 {loaded} / {total}）",
+    allCardsLoaded: "已加载全部 {total} 条",
+    burstPrimaryLabel: "所属代表卡",
+    jumpToPrimaryTip: "点击跳转到所属代表卡",
   },
   kbModal: {
     title: "AI 本机知识大厅",

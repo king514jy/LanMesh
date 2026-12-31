@@ -26,6 +26,14 @@ export const useKbStore = defineStore("kb", () => {
 
   // Agentic 智能精读与知识卡片状态
   const cards = ref<KbDocumentCard[]>([]);
+  const cardsTotal = ref<number>(0);
+  const allCardsTotal = ref<number>(0);
+  const cardsHasMore = ref<boolean>(false);
+  const isLoadingCards = ref<boolean>(false);
+  const isLoadingMoreCards = ref<boolean>(false);
+  const CARDS_PAGE_SIZE = 60;
+  let cardsRequestSeq = 0;
+
   const selectedCard = ref<KbDocumentCard | null>(null);
   const isCardModalOpen = ref(false);
   const agenticStatus = ref<AgenticKbStatus | null>(null);
@@ -106,7 +114,7 @@ export const useKbStore = defineStore("kb", () => {
       try {
         const [data] = await Promise.all([
           ApiService.fetchKbOverview(),
-          loadCards(120, 0),
+          loadCards(true),
         ]);
         if (data) {
           overview.value = data;
@@ -127,10 +135,14 @@ export const useKbStore = defineStore("kb", () => {
     currentCategory.value = null;
     if (!topicId) {
       topicDocuments.value = [];
+      await loadCards(true);
       return;
     }
     try {
-      const docs = await ApiService.fetchKbTopicDocuments(topicId);
+      const [docs] = await Promise.all([
+        ApiService.fetchKbTopicDocuments(topicId),
+        loadCards(true),
+      ]);
       topicDocuments.value = docs;
     } catch (_) {}
   }
@@ -140,14 +152,16 @@ export const useKbStore = defineStore("kb", () => {
     currentCategory.value = category;
     if (!category) {
       topicDocuments.value = [];
+      await loadCards(true);
       return;
     }
     // 汇总该大类下所有子主题的文档哈希
     const matchingTopics = topics.value.filter((tItem) => (tItem.category || t("stores.kb.uncategorized")) === category);
     try {
-      const lists = await Promise.all(
-        matchingTopics.map((t) => ApiService.fetchKbTopicDocuments(t.topic_id))
-      );
+      const [lists] = await Promise.all([
+        Promise.all(matchingTopics.map((t) => ApiService.fetchKbTopicDocuments(t.topic_id))),
+        loadCards(true),
+      ]);
       const seen = new Set<string>();
       const merged: KbDocumentDto[] = [];
       for (const list of lists) {
@@ -167,15 +181,28 @@ export const useKbStore = defineStore("kb", () => {
     try {
       const [data] = await Promise.all([
         ApiService.refreshKbOverview(),
-        loadCards(120, 0),
+        loadCards(true),
       ]);
       if (data) {
         overview.value = data;
         writeCachedOverview(data);
         if (currentTopicId.value) {
-          await selectTopic(currentTopicId.value);
+          const docs = await ApiService.fetchKbTopicDocuments(currentTopicId.value);
+          topicDocuments.value = docs;
         } else if (currentCategory.value) {
-          await selectCategory(currentCategory.value);
+          const matchingTopics = topics.value.filter((tItem) => (tItem.category || t("stores.kb.uncategorized")) === currentCategory.value);
+          const lists = await Promise.all(matchingTopics.map((t) => ApiService.fetchKbTopicDocuments(t.topic_id)));
+          const seen = new Set<string>();
+          const merged: KbDocumentDto[] = [];
+          for (const list of lists) {
+            for (const d of list) {
+              if (!seen.has(d.file_hash)) {
+                seen.add(d.file_hash);
+                merged.push(d);
+              }
+            }
+          }
+          topicDocuments.value = merged;
         }
       }
     } finally {
@@ -237,6 +264,8 @@ export const useKbStore = defineStore("kb", () => {
     mediaFilter.value = next;
     if (isInSearchMode.value && searchQuery.value.trim()) {
       executeSearch(searchQuery.value, next);
+    } else {
+      void loadCards(true);
     }
   }
 
@@ -404,11 +433,66 @@ export const useKbStore = defineStore("kb", () => {
     clearSearch();
   }
 
-  async function loadCards(limit = 50, offset = 0) {
+  function getCurrentTopicIdsFilter(): string[] {
+    if (currentTopicId.value) {
+      return [currentTopicId.value];
+    }
+    if (currentCategory.value) {
+      return topics.value
+        .filter((tItem) => (tItem.category || t("stores.kb.uncategorized")) === currentCategory.value)
+        .map((tItem) => tItem.topic_id);
+    }
+    return [];
+  }
+
+  async function loadCards(reset = true) {
+    const seq = ++cardsRequestSeq;
+    const topicIds = getCurrentTopicIdsFilter();
+    const offset = reset ? 0 : cards.value.length;
+
+    if (reset) {
+      isLoadingCards.value = true;
+      isLoadingMoreCards.value = false;
+    } else {
+      if (isLoadingCards.value || isLoadingMoreCards.value || !cardsHasMore.value) {
+        return;
+      }
+      isLoadingMoreCards.value = true;
+    }
+
     try {
-      const res = await ApiService.fetchKbCards(limit, offset);
-      cards.value = res;
-    } catch (_) {}
+      const page = await ApiService.fetchKbCards({
+        limit: CARDS_PAGE_SIZE,
+        offset,
+        topicIds,
+        mediaType: mediaFilter.value,
+      });
+      if (seq !== cardsRequestSeq) return;
+
+      if (reset) {
+        cards.value = page.items;
+      } else {
+        const seen = new Set(cards.value.map((c) => c.file_hash));
+        const nextItems = page.items.filter((c) => !seen.has(c.file_hash));
+        cards.value = [...cards.value, ...nextItems];
+      }
+      cardsTotal.value = page.total;
+      allCardsTotal.value = page.all_total;
+      cardsHasMore.value = page.has_more;
+    } catch (_) {
+    } finally {
+      if (seq === cardsRequestSeq) {
+        isLoadingCards.value = false;
+        isLoadingMoreCards.value = false;
+      }
+    }
+  }
+
+  async function loadMoreCards() {
+    if (isLoadingCards.value || isLoadingMoreCards.value || !cardsHasMore.value) {
+      return;
+    }
+    await loadCards(false);
   }
 
   async function loadCardForDocument(fileHash: string) {
@@ -471,6 +555,11 @@ export const useKbStore = defineStore("kb", () => {
     openHall,
     closeHall,
     cards,
+    cardsTotal,
+    allCardsTotal,
+    cardsHasMore,
+    isLoadingCards,
+    isLoadingMoreCards,
     selectedCard,
     isCardModalOpen,
     openCardModal,
@@ -480,6 +569,7 @@ export const useKbStore = defineStore("kb", () => {
     isTogglingAiReading,
     toggleAiReading,
     loadCards,
+    loadMoreCards,
     loadCardForDocument,
     pollAgenticStatus,
     triggerAgentic,

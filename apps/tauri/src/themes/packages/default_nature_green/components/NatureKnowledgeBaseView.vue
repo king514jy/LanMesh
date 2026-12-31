@@ -133,7 +133,7 @@
           >
             <BookOpen :size="13" />
             <span>{{ t('kbView.tabKb') }}</span>
-            <span v-if="nonSkippedCards.length > 0" class="text-[10px] font-mono opacity-75">({{ nonSkippedCards.length }})</span>
+            <span v-if="allKbCardCount > 0" class="text-[10px] font-mono opacity-75">({{ allKbCardCount }})</span>
           </button>
 
           <button
@@ -176,7 +176,7 @@
           {{ t('kbView.indexingProgress', { completed: indexingCompleted, total: indexingTotal, percent: indexingPercent }) }}
         </span>
         <span v-else>
-          {{ t('kbView.indexedAndCards', { docs: fn.kb.stats?.total_documents || 0, cards: nonSkippedCards.length }) }}
+          {{ t('kbView.indexedAndCards', { docs: fn.kb.stats?.total_documents || 0, cards: allKbCardCount }) }}
         </span>
       </div>
     </div>
@@ -386,7 +386,7 @@
       >
         <!-- 真正为空时：引导在外部 AI 助手中安装 LanMesh 插件 -->
         <div
-          v-if="nonSkippedCards.length === 0 && fn.kb.activeTopics.length === 0"
+          v-if="fn.kb.allCardsTotal === 0 && nonSkippedCards.length === 0 && fn.kb.activeTopics.length === 0"
           class="flex-1 flex flex-col items-center justify-center p-8 text-center"
         >
           <div class="w-12 h-12 rounded-2xl bg-[var(--nature-accent-wash)] text-primary flex items-center justify-center mb-3">
@@ -435,7 +435,7 @@
                 <Layers :size="13" class="shrink-0" />
                 <span class="truncate">{{ t('kbView.allCards') }}</span>
               </span>
-              <span class="text-[10px] font-mono opacity-70 shrink-0">{{ nonSkippedCards.length }}</span>
+              <span class="text-[10px] font-mono opacity-70 shrink-0">{{ allKbCardCount }}</span>
             </button>
 
             <!-- 重点人物快捷入口（有注册人脸时自动出现） -->
@@ -542,10 +542,23 @@
           </aside>
 
           <!-- 右侧全媒体卡片网格区 -->
-          <div class="flex-1 min-w-0 overflow-y-auto p-4 flex flex-col">
+          <div
+            ref="cardsScrollRef"
+            class="flex-1 min-w-0 overflow-y-auto p-4 flex flex-col"
+            @scroll="handleCardsScroll"
+          >
+            <!-- 首次加载中 -->
+            <div
+              v-if="fn.kb.isLoadingCards && displayedKbCards.length === 0"
+              class="flex-1 flex flex-col items-center justify-center py-16 text-slate-400"
+            >
+              <Loader2 :size="24" class="animate-spin text-primary mb-2" />
+              <div class="text-xs">{{ t('kbView.loadingMoreCards') }}</div>
+            </div>
+
             <!-- 当前筛选下无卡片 -->
             <div
-              v-if="displayedKbCards.length === 0"
+              v-else-if="displayedKbCards.length === 0"
               class="flex-1 flex flex-col items-center justify-center py-16 text-slate-400 border border-dashed border-[color:var(--nature-line)] rounded-xl bg-[var(--nature-surface)]"
             >
               <BookOpen :size="32" class="opacity-40 mb-2" />
@@ -561,7 +574,8 @@
             </div>
 
             <!-- 全媒体知识沉淀卡片网格 -->
-            <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-3">
+            <template v-else>
+              <div class="grid grid-cols-1 xl:grid-cols-2 gap-3">
               <div
                 v-for="card in displayedKbCards"
                 :key="card.file_hash"
@@ -624,7 +638,30 @@
                   </span>
                 </div>
               </div>
-            </div>
+              </div>
+
+              <!-- 触底加载哨兵与状态栏 -->
+              <div
+                ref="cardsLoadMoreSentinelRef"
+                class="pt-4 pb-2 flex items-center justify-center text-xs text-slate-400 shrink-0"
+              >
+                <span v-if="fn.kb.isLoadingMoreCards" class="inline-flex items-center gap-1.5 text-primary">
+                  <Loader2 :size="14" class="animate-spin" />
+                  <span>{{ t('kbView.loadingMoreCards') }}</span>
+                </span>
+                <button
+                  v-else-if="fn.kb.cardsHasMore"
+                  type="button"
+                  class="px-3.5 py-1.5 rounded-lg border border-[color:var(--nature-line)] bg-[var(--nature-surface)] hover:bg-[var(--nature-hover)] text-slate-600 dark:text-slate-300 text-xs transition-colors cursor-pointer"
+                  @click="fn.kb.loadMoreCards()"
+                >
+                  {{ t('kbView.loadMoreCardsBtn', { loaded: displayedKbCards.length, total: fn.kb.cardsTotal || displayedKbCards.length }) }}
+                </button>
+                <span v-else-if="displayedKbCards.length > 0" class="text-[11px] text-slate-400">
+                  {{ t('kbView.allCardsLoaded', { total: fn.kb.cardsTotal || displayedKbCards.length }) }}
+                </span>
+              </div>
+            </template>
           </div>
         </template>
       </div>
@@ -913,6 +950,22 @@
             <span v-if="selectedFilePath" class="truncate font-mono" :title="selectedFilePath">{{ selectedFilePath }}</span>
             <span v-else>{{ t('kbView.charCountLabel', { count: fn.kb.selectedDocument.char_count || fn.kb.selectedDocument.markdown_content?.length || 0 }) }}</span>
             <span class="shrink-0">{{ t('kbView.typeLabel', { type: formatMediaLabel(fn.kb.selectedDocument.format) }) }}</span>
+          </div>
+
+          <!-- 备选素材所属代表卡快捷跳转条 -->
+          <div
+            v-if="fn.kb.selectedDocument.burst_primary_hash && fn.kb.selectedDocument.burst_primary_title"
+            class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[color:var(--nature-line)] bg-[var(--nature-surface-muted)] text-[11px]"
+          >
+            <span class="text-slate-500 dark:text-slate-400 shrink-0">{{ t('kbView.burstPrimaryLabel') }}：</span>
+            <button
+              type="button"
+              class="min-w-0 flex-1 text-left font-medium text-primary hover:underline truncate cursor-pointer"
+              :title="t('kbView.jumpToPrimaryTip')"
+              @click="handleSelectBurstPrimary(fn.kb.selectedDocument.burst_primary_hash!)"
+            >
+              {{ fn.kb.selectedDocument.burst_primary_title }}
+            </button>
           </div>
 
           <!-- 图片/视频缩略图直观预览（图片点击全屏看原图，视频点击调用内置播放器播放） -->
@@ -1404,12 +1457,10 @@ function formatMediaLabel(fmt?: string): string {
   return f || t("kbView.mediaTypeDoc");
 }
 
-function matchesCurrentMediaFilter(fmt?: string): boolean {
-  const filter = props.fn.kb.mediaFilter;
-  if (filter === "all") return true;
-  if (filter === "image") return isImageFormat(fmt);
-  if (filter === "video") return isVideoFormat(fmt);
-  return !isImageFormat(fmt) && !isVideoFormat(fmt);
+function handleSelectBurstPrimary(fileHash: string) {
+  if (!fileHash) return;
+  void props.fn.kb.loadAndSelectDocument(fileHash);
+  void props.fn.kb.loadCardForDocument(fileHash);
 }
 
 // 过滤掉 skipped 噪音卡片，仅展示真正沉淀下来的知识卡片
@@ -1417,16 +1468,64 @@ const nonSkippedCards = computed<KbDocumentCard[]>(() =>
   props.fn.kb.cards.filter((c) => c.reading_level !== "skipped")
 );
 
-// 结合当前选中的目录树节点与媒体筛选条件，组装要显示的知识卡片
-const displayedKbCards = computed<KbDocumentCard[]>(() => {
-  const base = nonSkippedCards.value;
-  let list = base;
-  if (props.fn.kb.currentTopicId || props.fn.kb.currentCategory) {
-    const topicHashes = new Set(props.fn.kb.topicDocuments.map((d) => d.file_hash));
-    list = base.filter((c) => topicHashes.has(c.file_hash));
+const allKbCardCount = computed<number>(() =>
+  props.fn.kb.allCardsTotal > 0 ? props.fn.kb.allCardsTotal : nonSkippedCards.value.length
+);
+
+// 后端已按当前选中目录与媒体类型完成过滤与分页，前端直接展示已加载卡片
+const displayedKbCards = computed<KbDocumentCard[]>(() => nonSkippedCards.value);
+
+// 卡片列表触底加载（IntersectionObserver + 滚动兜底）
+const cardsScrollRef = ref<HTMLDivElement | null>(null);
+const cardsLoadMoreSentinelRef = ref<HTMLDivElement | null>(null);
+let cardsObserver: IntersectionObserver | null = null;
+
+function setupCardsObserver() {
+  if (cardsObserver) {
+    cardsObserver.disconnect();
+    cardsObserver = null;
   }
-  return list.filter((c) => matchesCurrentMediaFilter(c.format));
-});
+  const root = cardsScrollRef.value;
+  const sentinel = cardsLoadMoreSentinelRef.value;
+  if (!root || !sentinel || typeof IntersectionObserver === "undefined") return;
+
+  cardsObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting) && props.fn.kb.cardsHasMore) {
+        void props.fn.kb.loadMoreCards();
+      }
+    },
+    { root, rootMargin: "240px" }
+  );
+  cardsObserver.observe(sentinel);
+}
+
+function handleCardsScroll(e: Event) {
+  const el = e.target as HTMLElement | null;
+  if (!el || !props.fn.kb.cardsHasMore || props.fn.kb.isLoadingMoreCards || props.fn.kb.isLoadingCards) {
+    return;
+  }
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+    void props.fn.kb.loadMoreCards();
+  }
+}
+
+watch(
+  [cardsScrollRef, cardsLoadMoreSentinelRef],
+  () => {
+    setupCardsObserver();
+  },
+  { flush: "post" }
+);
+
+watch(
+  () => [props.fn.kb.currentTopicId, props.fn.kb.currentCategory, props.fn.kb.mediaFilter],
+  () => {
+    if (cardsScrollRef.value) {
+      cardsScrollRef.value.scrollTop = 0;
+    }
+  }
+);
 
 const selectedFilePath = computed(() => {
   const docPath = props.fn.kb.selectedDocument?.file_path;
@@ -1485,6 +1584,10 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (cardsObserver) {
+    cardsObserver.disconnect();
+    cardsObserver = null;
+  }
   window.removeEventListener("keydown", handleLightboxKeydown);
 });
 

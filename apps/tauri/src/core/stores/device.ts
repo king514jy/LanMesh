@@ -47,6 +47,29 @@ export function extractLanIp(node: any, fallback = "127.0.0.1"): string {
   return ip;
 }
 
+function stableDeviceIdentity(device: DeviceModel): string {
+  const mac = (device.mac_address || "").trim().toLowerCase();
+  if (mac && mac !== "00:00:00:00:00:00") {
+    return `${mac}:${device.port}`;
+  }
+  return device.id;
+}
+
+export function sortPeersStably(list: DeviceModel[]): DeviceModel[] {
+  const displayName = (d: DeviceModel) => (d.remark || d.name || "").trim();
+  return [...list].sort((a, b) => {
+    if (a.is_online !== b.is_online) return a.is_online ? -1 : 1;
+    const nameCmp = displayName(a).localeCompare(displayName(b), undefined, {
+      sensitivity: "base",
+      numeric: true,
+    });
+    if (nameCmp !== 0) return nameCmp;
+    const idKeyCmp = stableDeviceIdentity(a).localeCompare(stableDeviceIdentity(b));
+    if (idKeyCmp !== 0) return idKeyCmp;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export const useDeviceStore = defineStore("device", () => {
   const localDevice = ref<DeviceModel>({
     id: "local",
@@ -157,7 +180,7 @@ export const useDeviceStore = defineStore("device", () => {
     try {
       const list = await ApiService.fetchPeers();
       if (list !== null) {
-        peers.value = list;
+        peers.value = sortPeersStably(list);
       }
     } finally {
       isLoading.value = false;
@@ -169,7 +192,7 @@ export const useDeviceStore = defineStore("device", () => {
     try {
       const list = await ApiService.rescanPeers();
       if (list !== null) {
-        peers.value = list;
+        peers.value = sortPeersStably(list);
       }
     } finally {
       isLoading.value = false;
@@ -193,6 +216,7 @@ export const useDeviceStore = defineStore("device", () => {
     if (ok) {
       const p = peers.value.find((x) => x.id === peerId);
       if (p) p.remark = remark;
+      peers.value = sortPeersStably(peers.value);
     }
     return ok;
   }
