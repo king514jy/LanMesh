@@ -3035,16 +3035,18 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             let conn = state.content_read_conn.lock().unwrap();
             MeshDatabase::list_topics(&conn).unwrap_or_default()
         };
-        let mount_rows: Vec<(String, String, String, String, i64, i64)> = {
+        let mut images_remaining: usize = 0;
+        let mut videos_remaining: usize = 0;
+        let mut items = Vec::new();
+        {
             let conn = state.read_conn.lock().unwrap();
-            let mut list = Vec::new();
             let mime_cond = match media_type.as_str() {
                 "image" => "mime_type LIKE 'image/%' AND file_size >= 15360",
                 "video" => "mime_type LIKE 'video/%' AND file_size > 0",
                 _ => "(mime_type LIKE 'image/%' AND file_size >= 15360) OR (mime_type LIKE 'video/%' AND file_size > 0)",
             };
             let sql = format!(
-                "SELECT virtual_hash, file_name, relative_path, mime_type, file_size, modified_at FROM mounted_files WHERE mount_id = ?1 AND is_dir = 0 AND ({}) AND (?2 IS NULL OR LOWER(REPLACE(relative_path, '\\', '/')) LIKE ?2) AND (?3 IS NULL OR LOWER(REPLACE(relative_path, '\\', '/')) LIKE ?3) ORDER BY modified_at DESC LIMIT 300",
+                "SELECT virtual_hash, file_name, relative_path, mime_type, file_size, modified_at FROM mounted_files WHERE mount_id = ?1 AND is_dir = 0 AND ({}) AND (?2 IS NULL OR LOWER(REPLACE(relative_path, '\\', '/')) LIKE ?2) AND (?3 IS NULL OR LOWER(REPLACE(relative_path, '\\', '/')) LIKE ?3) ORDER BY modified_at DESC, relative_path ASC",
                 mime_cond
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -3061,47 +3063,50 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
                         ))
                     },
                 ) {
-                    list = rows.flatten().collect();
+                    for row in rows.flatten() {
+                        let (vhash, file_name, rel_path, mime_type, size_bytes, modified_at) = row;
+                        if existing_cards.contains(&vhash) || is_noisy_media_path(&rel_path) {
+                            continue;
+                        }
+                        if let Some(ref prefix) = dir_prefix {
+                            if !path_matches_prefix(&rel_path, prefix) {
+                                continue;
+                            }
+                        }
+                        let mtype = if mime_type.starts_with("video/") {
+                            videos_remaining += 1;
+                            "video"
+                        } else {
+                            images_remaining += 1;
+                            "image"
+                        };
+                        if items.len() < batch_size {
+                            let taken_at_display = mesh_core::resolve_real_taken_date(
+                                std::path::Path::new(&rel_path),
+                                None,
+                                modified_at,
+                            );
+                            items.push(json!({
+                                "file_hash": vhash,
+                                "source": "mount",
+                                "mount_id": target_mount_id,
+                                "media_type": mtype,
+                                "title": file_name,
+                                "format": mtype,
+                                "mime_type": mime_type,
+                                "path": rel_path,
+                                "size_bytes": size_bytes,
+                                "modified_at": modified_at,
+                                "modified_at_iso": format_timestamp_iso(modified_at),
+                                "taken_at_display": taken_at_display,
+                            }));
+                        }
+                    }
                 }
-            }
-            list
-        };
-
-        let mut items = Vec::new();
-        for (vhash, file_name, rel_path, mime_type, size_bytes, modified_at) in mount_rows {
-            if existing_cards.contains(&vhash) || is_noisy_media_path(&rel_path) {
-                continue;
-            }
-            if let Some(ref prefix) = dir_prefix {
-                if !path_matches_prefix(&rel_path, prefix) {
-                    continue;
-                }
-            }
-            let mtype = if mime_type.starts_with("video/") { "video" } else { "image" };
-            let taken_at_display = mesh_core::resolve_real_taken_date(
-                std::path::Path::new(&rel_path),
-                None,
-                modified_at,
-            );
-            items.push(json!({
-                "file_hash": vhash,
-                "source": "mount",
-                "mount_id": target_mount_id,
-                "media_type": mtype,
-                "title": file_name,
-                "format": mtype,
-                "mime_type": mime_type,
-                "path": rel_path,
-                "size_bytes": size_bytes,
-                "modified_at": modified_at,
-                "modified_at_iso": format_timestamp_iso(modified_at),
-                "taken_at_display": taken_at_display,
-            }));
-            if items.len() >= batch_size {
-                break;
-            }
+            };
         }
 
+        let total_remaining = images_remaining + videos_remaining;
         let topics_json: Vec<Value> = existing_topics
             .into_iter()
             .take(50)
@@ -3112,9 +3117,14 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             "source": "mount",
             "mount_id": target_mount_id,
             "media_type": media_type,
+            "progress": {
+                "images_remaining": images_remaining,
+                "videos_remaining": videos_remaining,
+                "remaining_count": total_remaining,
+            },
             "existing_topics": topics_json,
             "batch_size": items.len(),
-            "has_more": items.len() >= batch_size,
+            "has_more": total_remaining > items.len(),
             "items": items,
         }));
     }
@@ -3295,8 +3305,7 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
             WHERE sm.is_enabled = 1 AND sm.allow_mcp_read = 1 AND mf.is_dir = 0
               AND ({})
               AND (?1 IS NULL OR LOWER(REPLACE(mf.relative_path, '\', '/')) LIKE ?1)
-            ORDER BY mf.modified_at DESC
-            LIMIT 200
+            ORDER BY mf.modified_at DESC, mf.relative_path ASC
             "#,
             mount_mime_cond
         );
@@ -3315,8 +3324,12 @@ fn tool_next_organize_batch(state: &DaemonState, args: &Value) -> Result<Value, 
                 ))
             }) {
                 for row in rows.flatten() {
-                    if !existing_card_hashes.contains(&row.0) {
-                        mounted_media_candidates.push(row);
+                    if existing_card_hashes.contains(&row.0) || is_noisy_media_path(&row.5) {
+                        continue;
+                    }
+                    mounted_media_candidates.push(row);
+                    if mounted_media_candidates.len() >= batch_size {
+                        break;
                     }
                 }
             }
@@ -5811,5 +5824,111 @@ mod tests {
         let second_text = String::from_utf8_lossy(&second_chunk);
         assert!(second_text.contains("event: message"));
         assert!(second_text.contains("\"id\":99"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_next_organize_batch_mount_skips_over_300_carded_items() {
+        let temp_dir = std::env::temp_dir().join(format!("mesh_mcp_mount_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let conn = Arc::new(Mutex::new(MeshDatabase::open_in_memory().unwrap()));
+        {
+            let db = conn.lock().unwrap();
+            db.execute(
+                "INSERT INTO storage_mounts (mount_id, name, protocol, endpoint_url, root_path, is_enabled, allow_mcp_read, created_at, updated_at) VALUES (?1, ?2, 'webdav', 'http://127.0.0.1:5005', '/', 1, 1, 1000, 1000)",
+                rusqlite::params!["mount_test_1", "我的 WebDAV 存储"],
+            )
+            .unwrap();
+
+            for i in 1..=310i64 {
+                let vhash = format!("vhash_{:04}", i);
+                let rel_path = format!("/我的相册/2026/IMG_{:04}.jpg", i);
+                let file_name = format!("IMG_{:04}.jpg", i);
+                db.execute(
+                    "INSERT INTO mounted_files (mount_id, relative_path, parent_dir, file_name, file_size, mime_type, modified_at, virtual_hash, is_dir, indexed_at) VALUES (?1, ?2, '/我的相册/2026', ?3, 50000, 'image/jpeg', ?4, ?5, 0, 1000)",
+                    rusqlite::params!["mount_test_1", rel_path, file_name, 1000 + i, vhash],
+                )
+                .unwrap();
+
+                // 最新的 305 张（i = 6..=310）都已建卡，最旧的 5 张（i = 1..=5）未整理
+                if i > 5 {
+                    db.execute(
+                        "INSERT INTO kb_document_cards (file_hash, title, executive_summary, key_takeaways_json, entities_json, reading_level, created_at, updated_at) VALUES (?1, ?2, 'summary', '[]', '[]', 'deep', 1000, 1000)",
+                        rusqlite::params![vhash, file_name],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let config = MeshConfig::default();
+        let peers = PeerRegistry::new();
+        let (clip, _) = MeshClipboard::new();
+        let clipboard = Arc::new(clip);
+        let thumbnails = Arc::new(ThumbnailGenerator::new(&temp_dir));
+        let (state, _) = DaemonState::new(config, conn, peers, clipboard, thumbnails);
+        let app = create_api_router(Arc::new(state));
+
+        // 1. 指定 mount_id 领取：应跳过前 305 张已建卡图片，精准返回剩余 5 张
+        let req_mount = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lanmesh_next_organize_batch",
+                        "arguments": {
+                            "mount_id": "mount_test_1",
+                            "media_type": "image",
+                            "batch_size": 8
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp_mount = app.clone().oneshot(req_mount).await.unwrap();
+        assert_eq!(resp_mount.status(), StatusCode::OK);
+        let body_mount = to_bytes(resp_mount.into_body(), usize::MAX).await.unwrap();
+        let val_mount: Value = serde_json::from_slice(&body_mount).unwrap();
+        let text_mount = val_mount["result"]["content"][0]["text"].as_str().unwrap();
+        let payload_mount: Value = serde_json::from_str(text_mount).unwrap();
+        assert_eq!(payload_mount["items"].as_array().unwrap().len(), 5);
+        assert_eq!(payload_mount["has_more"], false);
+        assert_eq!(payload_mount["progress"]["images_remaining"], 5);
+
+        // 2. 不传 mount_id 的全局混合派发：也应跳过前 305 张已建卡图片，返回剩余 5 张
+        let req_global = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lanmesh_next_organize_batch",
+                        "arguments": {
+                            "media_type": "image",
+                            "batch_size": 8
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp_global = app.oneshot(req_global).await.unwrap();
+        assert_eq!(resp_global.status(), StatusCode::OK);
+        let body_global = to_bytes(resp_global.into_body(), usize::MAX).await.unwrap();
+        let val_global: Value = serde_json::from_slice(&body_global).unwrap();
+        let text_global = val_global["result"]["content"][0]["text"].as_str().unwrap();
+        let payload_global: Value = serde_json::from_str(text_global).unwrap();
+        assert_eq!(payload_global["items"].as_array().unwrap().len(), 5);
     }
 }

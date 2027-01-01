@@ -1,6 +1,6 @@
 [package]
 name = "lan-mesh-tauri"
-version = "0.1.9"
+version = "0.1.10"
 description = "LanMesh Desktop (Tauri)"
 authors = ["LanMesh Contributors"]
 edition = "2021"
